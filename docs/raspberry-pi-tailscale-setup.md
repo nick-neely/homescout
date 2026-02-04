@@ -1,6 +1,6 @@
 # Setting up homescout on a Raspberry Pi (Tailscale exit node + Tailscale Drive)
 
-This guide walks through installing and running **homescout** on a Raspberry Pi from scratch: clone the repo on the Pi, build and install the binary, configure it, share the data directory with **Tailscale Drive** (Taildrive), and schedule device scans and speedtests. The Pi is assumed to be (or become) a **Tailscale exit node** so it is always on the tailnet; Taildrive is used so another machine (e.g. an Oracle VM or your laptop) can read the JSON/JSONL output without SSH or rsync.
+This guide walks through installing and running **homescout** on a Raspberry Pi from scratch: clone the repo on the Pi, build and install the binary, configure it, share the data directory with **Tailscale Drive** (Taildrive), and schedule device scans and speedtests. The Pi is assumed to be (or become) a **Tailscale exit node** so it is always on the tailnet; Taildrive is used so another machine (e.g. a VPS, server, or your laptop) can read the JSON/JSONL output without SSH or rsync.
 
 ## Prerequisites
 
@@ -116,10 +116,10 @@ sudo cp ~/homescout/config.sample.yaml /etc/homescout/config.yaml
 
 Edit `/etc/homescout/config.yaml` if you need to change defaults (e.g. `output_dir`, `subnet`, `speedtest_every_n_scans`).
 
-(Optional) Create an empty or sample known-devices file so the path exists:
+(Optional) Create an empty or sample known-devices file so the path exists (adjust `~/homescout` if you cloned elsewhere):
 
 ```bash
-sudo cp /home/pi/homescout/known_devices.sample.yaml /etc/homescout/known_devices.yaml
+sudo cp ~/homescout/known_devices.sample.yaml /etc/homescout/known_devices.yaml
 sudo chown root:root /etc/homescout/known_devices.yaml
 ```
 
@@ -127,7 +127,7 @@ Edit `/etc/homescout/known_devices.yaml` to add friendly names (and optional `no
 
 ## 6. Share the output directory with Tailscale Drive
 
-Taildrive lets other devices on your tailnet access a folder on the Pi. Share the homescout data directory so your Oracle VM (or any other machine on the tailnet) can read `current.json`, `history/*.jsonl`, and `speedtests.jsonl` without SSH.
+Taildrive lets other devices on your tailnet access a folder on the Pi. Share the homescout data directory so a VPS, server, or any other machine on the tailnet can read `current.json`, `history/*.jsonl`, and `speedtests.jsonl` without SSH.
 
 On the Pi:
 
@@ -135,17 +135,30 @@ On the Pi:
 tailscale drive share homescout /var/lib/homescout
 ```
 
-List shares to confirm:
+List shares on the Pi to confirm (this shows only shares from _this_ machine):
 
 ```bash
 tailscale drive list
 ```
 
-On another device (e.g. your laptop or Oracle VM), connect to Taildrive at `http://100.100.100.100:8080` (e.g. in Finder “Connect to Server”, or mount via WebDAV). The path to this share will look like:
+**Accessing the share from another device (VPS, server, laptop, etc.):**  
+To open the Pi’s share you connect to **Taildrive’s WebDAV server** from the other device. Taildrive is available at a fixed address on every Tailscale-connected device: **`http://100.100.100.100:8080`**. You’ll see a folder per machine; inside the Pi’s folder you’ll see the `homescout` share.
 
-`/<your-tailnet>/<pi-hostname>/homescout`
+**Windows — map the drive:**
 
-Example: if your tailnet is `mycompany.com` and the Pi hostname is `raspberrypi`, you’ll see `mycompany.com/raspberrypi/homescout` with `current.json`, `history/`, and `speedtests.jsonl` once homescout has run at least once.
+1. Open **File Explorer** → **This PC**.
+2. Click **Map network drive** (or **Computer** tab → **Map network drive**).
+3. Choose a drive letter (e.g. Z:).
+4. In **Folder**, enter: `http://100.100.100.100:8080`  
+   (If Windows refuses HTTP WebDAV, use a small tool like [RaiDrive](https://www.raidrive.com/) and add a WebDAV site with that URL.)
+5. Finish the wizard. You may be prompted to sign in—use **Guest** or leave blank if your tailnet allows it.
+6. In the new drive you’ll see a folder with your tailnet name; open it → your Pi’s hostname → **homescout**. That’s where `current.json`, `history/`, and `speedtests.jsonl` appear once homescout has run.
+
+**macOS:**  
+**Finder** → **Go** → **Connect to Server** (or Cmd+K). Enter `http://100.100.100.100:8080`, connect as **Guest**. Browse to `<tailnet>/<pi-hostname>/homescout`.
+
+**Linux (VPS, server, or other):**  
+Mount via WebDAV with `davfs2` or use a file manager that supports WebDAV (e.g. GNOME Files: “Other Locations” → “Connect to Server”, then `dav://100.100.100.100:8080`), or use command-line tools (e.g. `rclone` or `curl`) to read files from `http://100.100.100.100:8080/<tailnet>/<pi-hostname>/homescout/`.
 
 ## 7. Schedule device scans and speedtests
 
@@ -156,6 +169,8 @@ You can run homescout in two ways: as a **long-lived daemon** with `--schedule` 
 With `--schedule`, homescout runs as a single long-lived process: it performs a scan immediately, then every `scan_interval_hint` seconds (e.g. 300 = 5 minutes). Speedtests run automatically every `speedtest_every_n_scans` scans (e.g. 12 → about hourly when scanning every 5 min). No cron needed.
 
 Run it as a systemd service so it restarts on reboot and on failure:
+
+Create the service file (this writes `/etc/systemd/system/homescout.service`):
 
 ```bash
 sudo tee /etc/systemd/system/homescout.service << 'EOF'
@@ -231,7 +246,7 @@ Then from another device on the tailnet, open Taildrive (`100.100.100.100:8080`)
 
 ## 9. Optional: run as a dedicated user
 
-For a cleaner setup, run homescout as a dedicated user:
+You can do this at any time, including after you’ve already been running homescout. For a cleaner setup, run homescout as a dedicated user:
 
 ```bash
 sudo useradd -r -s /bin/false homescout
