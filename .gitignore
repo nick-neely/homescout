@@ -30,7 +30,7 @@ go.work.sum
 # env file
 .env
 
-# Local config (use config.sample.yaml or /etc/homescout/config.yaml in production)
+# Local config (copy config.sample.yaml to config.yaml; production often uses /etc/homescout/config.yaml)
 config.yaml
 config.yml
 

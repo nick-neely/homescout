@@ -1,0 +1,20 @@
+# homescout config — copy to config.yaml and adjust as needed.
+# Env overrides: HOMESCOUT_OUTPUT_DIR, HOMESCOUT_SUBNET, etc. (see README).
+
+output_dir: /var/lib/homescout
+subnet: auto
+scan_interval_hint: 300
+speedtest_every_n_scans: 12
+retention_days: 30
+speedtest_retention_days: 90
+history_compression_days: 7
+known_devices_file: /etc/homescout/known_devices.yaml
+# Optional: set to true to use --schedule (run as daemon); or pass --schedule on CLI
+# schedule_scans: false
+
+# Optional: Prometheus metrics (e.g. :9090); leave empty to disable
+# metrics_addr:
+
+# Optional: archive speedtests to speedtests/YYYY-MM-DD.jsonl after N days (0 = off)
+# speedtest_archive_days: 0
+# speedtest_archive_compression_days: 0

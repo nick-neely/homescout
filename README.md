@@ -31,12 +31,12 @@ Without a config file, homescout uses defaults (e.g. `output_dir: /var/lib/homes
 
 All output lives under `output_dir` (default `/var/lib/homescout`):
 
-| Path                       | Description                                               |
-| -------------------------- | --------------------------------------------------------- |
-| `current.json`             | Latest scan: metadata, devices, stats (atomic overwrite). |
-| `history/YYYY-MM-DD.jsonl` | One JSON object per line, one file per day (append-only). |
-| `speedtests.jsonl`         | One speedtest result per line (append-only).              |
-| `speedtests/YYYY-MM-DD.jsonl(.gz)` | Archived speedtests (optional).                  |
+| Path                               | Description                                               |
+| ---------------------------------- | --------------------------------------------------------- |
+| `current.json`                     | Latest scan: metadata, devices, stats (atomic overwrite). |
+| `history/YYYY-MM-DD.jsonl`         | One JSON object per line, one file per day (append-only). |
+| `speedtests.jsonl`                 | One speedtest result per line (append-only).              |
+| `speedtests/YYYY-MM-DD.jsonl(.gz)` | Archived speedtests (optional).                           |
 
 History and speedtest files are pruned automatically by retention settings.
 
@@ -89,7 +89,7 @@ homescout --config /etc/homescout/config.yaml --metrics-addr :9090
 
 ## Configuration
 
-homescout reads a simple YAML config and supports environment overrides with the `HOMESCOUT_` prefix (e.g. `HOMESCOUT_OUTPUT_DIR`, `HOMESCOUT_SUBNET`). Order: defaults → YAML → env → CLI flags.
+homescout reads a simple YAML config and supports environment overrides with the `HOMESCOUT_` prefix (e.g. `HOMESCOUT_OUTPUT_DIR`, `HOMESCOUT_SUBNET`). Order: defaults → YAML → env → CLI flags. Copy `config.sample.yaml` to `config.yaml` to get started.
 
 Example `config.yaml`:
 
@@ -108,20 +108,20 @@ history_compression_days: 7
 known_devices_file: /etc/homescout/known_devices.yaml
 ```
 
-| Key                        | Purpose                                                           |
-| -------------------------- | ----------------------------------------------------------------- |
-| `output_dir`               | Directory for `current.json`, `history/`, and `speedtests.jsonl`. |
-| `subnet`                   | CIDR to scan (e.g. `192.168.1.0/24`) or `auto` to detect.         |
-| `scan_interval_hint`       | Scan cadence in seconds (metadata only).                          |
-| `schedule_scans`           | Enable scheduled scanning mode.                                   |
-| `metrics_addr`             | Listen address for Prometheus metrics (empty disables).           |
-| `speedtest_every_n_scans`  | Run speedtest every N scans.                                      |
-| `retention_days`           | Days to keep history files.                                       |
-| `speedtest_retention_days` | Days to keep speedtest lines.                                     |
-| `speedtest_archive_days`   | Archive speedtests older than N days into `speedtests/`.           |
-| `speedtest_archive_compression_days` | Gzip archived speedtests older than N days.             |
-| `history_compression_days` | Gzip history files older than N days (0 disables).                |
-| `known_devices_file`       | Optional YAML with friendly names/notes per device.               |
+| Key                                  | Purpose                                                           |
+| ------------------------------------ | ----------------------------------------------------------------- |
+| `output_dir`                         | Directory for `current.json`, `history/`, and `speedtests.jsonl`. |
+| `subnet`                             | CIDR to scan (e.g. `192.168.1.0/24`) or `auto` to detect.         |
+| `scan_interval_hint`                 | Scan cadence in seconds (metadata only).                          |
+| `schedule_scans`                     | Enable scheduled scanning mode.                                   |
+| `metrics_addr`                       | Listen address for Prometheus metrics (empty disables).           |
+| `speedtest_every_n_scans`            | Run speedtest every N scans.                                      |
+| `retention_days`                     | Days to keep history files.                                       |
+| `speedtest_retention_days`           | Days to keep speedtest lines.                                     |
+| `speedtest_archive_days`             | Archive speedtests older than N days into `speedtests/`.          |
+| `speedtest_archive_compression_days` | Gzip archived speedtests older than N days.                       |
+| `history_compression_days`           | Gzip history files older than N days (0 disables).                |
+| `known_devices_file`                 | Optional YAML with friendly names/notes per device.               |
 
 ### Known devices
 
