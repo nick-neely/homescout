@@ -86,10 +86,10 @@ cd homescout
 make build
 ```
 
-Install the binary to `/usr/local/bin` so it is available system-wide:
+Build as your normal user (so `go` is in your PATH), then install with `sudo` (writing to `/usr/local/bin` needs root):
 
 ```bash
-make install-pi
+sudo make install-pi
 ```
 
 Verify:

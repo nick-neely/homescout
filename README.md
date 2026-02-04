@@ -193,10 +193,11 @@ sudo systemctl enable --now homescout.timer
 ### Install on Raspberry Pi
 
 ```bash
-make install-pi
+make build
+sudo make install-pi
 ```
 
-Builds and installs to `/usr/local/bin/homescout`.
+Build as your user (so Go is in PATH), then install with sudo. Installs to `/usr/local/bin/homescout`.
 
 ## Syncing data
 

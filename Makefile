@@ -6,7 +6,8 @@ build:
 test:
 	go test ./...
 
-install-pi: build
+# Install to /usr/local/bin. Run "make build" as your user first (so Go is in PATH), then "sudo make install-pi".
+install-pi:
 	install -m 0755 bin/homescout /usr/local/bin/homescout
 
 clean:
