@@ -17,12 +17,17 @@ const (
 	currentFileName   = "current.json"
 	speedtestFileName = "speedtests.jsonl"
 	historyDirName    = "history"
+	speedtestDirName  = "speedtests"
 )
 
 func EnsureDirs(baseDir string) error {
 	historyDir := filepath.Join(baseDir, historyDirName)
 	if err := os.MkdirAll(historyDir, 0o755); err != nil {
 		return fmt.Errorf("create history dir: %w", err)
+	}
+	speedtestDir := filepath.Join(baseDir, speedtestDirName)
+	if err := os.MkdirAll(speedtestDir, 0o755); err != nil {
+		return fmt.Errorf("create speedtest dir: %w", err)
 	}
 	return nil
 }
@@ -74,27 +79,25 @@ func LoadCurrent(baseDir string) (*Snapshot, error) {
 }
 
 func LoadSpeedtests(baseDir string) ([]SpeedtestResult, error) {
-	filePath := filepath.Join(baseDir, speedtestFileName)
-	file, err := os.Open(filePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read speedtests: %w", err)
-	}
-	defer file.Close()
-
 	var results []SpeedtestResult
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		var result SpeedtestResult
-		if err := json.Unmarshal(scanner.Bytes(), &result); err != nil {
+	if err := readSpeedtestsFile(filepath.Join(baseDir, speedtestFileName), &results); err != nil {
+		return results, err
+	}
+
+	speedtestDir := filepath.Join(baseDir, speedtestDirName)
+	entries, err := os.ReadDir(speedtestDir)
+	if err != nil && !os.IsNotExist(err) {
+		return results, fmt.Errorf("read speedtest dir: %w", err)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".jsonl") && !strings.HasSuffix(name, ".jsonl.gz") {
 			continue
 		}
-		results = append(results, result)
-	}
-	if err := scanner.Err(); err != nil {
-		return results, fmt.Errorf("scan speedtests: %w", err)
+		path := filepath.Join(speedtestDir, name)
+		if err := readSpeedtestsFile(path, &results); err != nil {
+			return results, err
+		}
 	}
 	return results, nil
 }
@@ -134,7 +137,7 @@ func RetainHistory(baseDir string, retentionDays int, compressDays int) error {
 	return nil
 }
 
-func RetainSpeedtests(baseDir string, retentionDays int) error {
+func RetainSpeedtests(baseDir string, retentionDays int, archiveDays int, archiveCompressionDays int) error {
 	if retentionDays <= 0 {
 		return nil
 	}
@@ -149,7 +152,12 @@ func RetainSpeedtests(baseDir string, retentionDays int) error {
 	defer file.Close()
 
 	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
+	archiveCutoff := time.Time{}
+	if archiveDays > 0 {
+		archiveCutoff = time.Now().UTC().AddDate(0, 0, -archiveDays)
+	}
 	var kept []SpeedtestResult
+	archiveBuckets := make(map[string][]SpeedtestResult)
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		var result SpeedtestResult
@@ -157,7 +165,12 @@ func RetainSpeedtests(baseDir string, retentionDays int) error {
 			continue
 		}
 		if result.Timestamp.After(cutoff) {
-			kept = append(kept, result)
+			if !archiveCutoff.IsZero() && result.Timestamp.Before(archiveCutoff) {
+				key := result.Timestamp.Format("2006-01-02")
+				archiveBuckets[key] = append(archiveBuckets[key], result)
+			} else {
+				kept = append(kept, result)
+			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
@@ -175,8 +188,105 @@ func RetainSpeedtests(baseDir string, retentionDays int) error {
 			return fmt.Errorf("encode speedtests: %w", err)
 		}
 	}
+	if err := writeFileAtomic(filePath, []byte(builder.String()), 0o644); err != nil {
+		return err
+	}
 
-	return writeFileAtomic(filePath, []byte(builder.String()), 0o644)
+	if len(archiveBuckets) > 0 {
+		archiveDir := filepath.Join(baseDir, speedtestDirName)
+		if err := os.MkdirAll(archiveDir, 0o755); err != nil {
+			return fmt.Errorf("create speedtest dir: %w", err)
+		}
+		for date, results := range archiveBuckets {
+			path := filepath.Join(archiveDir, date+".jsonl")
+			var archiveBuilder strings.Builder
+			archiveEncoder := json.NewEncoder(&archiveBuilder)
+			for _, result := range results {
+				if err := archiveEncoder.Encode(result); err != nil {
+					return fmt.Errorf("encode speedtest archive: %w", err)
+				}
+			}
+			if err := appendFile(path, []byte(archiveBuilder.String())); err != nil {
+				return fmt.Errorf("append speedtest archive: %w", err)
+			}
+		}
+	}
+
+	if archiveCompressionDays > 0 {
+		if err := compressSpeedtestArchives(baseDir, archiveCompressionDays); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func readSpeedtestsFile(path string, results *[]SpeedtestResult) error {
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read speedtests: %w", err)
+	}
+	defer file.Close()
+
+	var reader io.Reader = file
+	if strings.HasSuffix(path, ".gz") {
+		gzReader, err := gzip.NewReader(file)
+		if err != nil {
+			return fmt.Errorf("open gzip speedtests: %w", err)
+		}
+		defer gzReader.Close()
+		reader = gzReader
+	}
+
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		var result SpeedtestResult
+		if err := json.Unmarshal(scanner.Bytes(), &result); err != nil {
+			continue
+		}
+		*results = append(*results, result)
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("scan speedtests: %w", err)
+	}
+	return nil
+}
+
+func compressSpeedtestArchives(baseDir string, compressDays int) error {
+	if compressDays <= 0 {
+		return nil
+	}
+	speedtestDir := filepath.Join(baseDir, speedtestDirName)
+	entries, err := os.ReadDir(speedtestDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read speedtest dir: %w", err)
+	}
+
+	compressCutoff := time.Now().UTC().AddDate(0, 0, -compressDays)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		baseName := strings.TrimSuffix(name, ".jsonl")
+		date, err := time.Parse("2006-01-02", baseName)
+		if err != nil {
+			continue
+		}
+		if date.Before(compressCutoff) {
+			path := filepath.Join(speedtestDir, name)
+			if err := gzipFile(path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
