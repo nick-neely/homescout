@@ -8,24 +8,33 @@ Network device and speed monitor for Raspberry Pi (or any Linux host). Discovers
 - **Linux** recommended: ARP and ping-based discovery are disabled on Windows.
 - Optional: `ip neigh` or `arp` for MAC resolution; otherwise devices are still listed by IP with best-effort hostname.
 
+## Features
+
+- ARP discovery + bounded-concurrency ping sweep for a /24 subnet.
+- MAC vendor lookup with an embedded IEEE OUI database.
+- Reverse DNS hostname resolution where possible.
+- Speedtest metrics via `github.com/showwin/speedtest-go`.
+- Atomic `current.json` plus append-only JSONL logs for history and speedtests.
+- Retention controls and optional gzip compression of old history files.
+
 ## Quick start
 
 ```bash
 make build
-./bin/homescout -config config.yaml
+./bin/homescout --config config.yaml
 ```
 
-Without a config file, homescout uses defaults (e.g. `output_dir: data`, `subnet` from the first interface). Use `-config /path/to/config.yaml` for production.
+Without a config file, homescout uses defaults (e.g. `output_dir: /var/lib/homescout`, `subnet: auto`). Use `--config /path/to/config.yaml` for production.
 
 ## Output layout
 
-All output lives under `output_dir` (default `data/`):
+All output lives under `output_dir` (default `/var/lib/homescout`):
 
-| Path                       | Description                                                  |
-| -------------------------- | ------------------------------------------------------------ |
-| `current.json`             | Latest scan: timestamp, network, devices (atomic overwrite). |
-| `history/YYYY-MM-DD.jsonl` | One JSON object per line, one file per day (append-only).    |
-| `speedtests.jsonl`         | One speedtest result per line (append-only).                 |
+| Path                       | Description                                               |
+| -------------------------- | --------------------------------------------------------- |
+| `current.json`             | Latest scan: metadata, devices, stats (atomic overwrite). |
+| `history/YYYY-MM-DD.jsonl` | One JSON object per line, one file per day (append-only). |
+| `speedtests.jsonl`         | One speedtest result per line (append-only).              |
 
 History and speedtest files are pruned automatically by retention settings.
 
@@ -36,8 +45,8 @@ History and speedtest files are pruned automatically by retention settings.
 Run a device scan and optionally a speedtest:
 
 ```bash
-homescout -config /etc/homescout/config.yaml
-homescout -config /etc/homescout/config.yaml -with-speedtest   # force speedtest this run
+homescout --config /etc/homescout/config.yaml
+homescout --config /etc/homescout/config.yaml --with-speedtest   # force speedtest this run
 ```
 
 Speedtest can also run automatically every N scans via config (`speedtest_every_n_scans`).
@@ -47,11 +56,11 @@ Speedtest can also run automatically every N scans via config (`speedtest_every_
 Export speedtest history to JSON or CSV (e.g. for dashboards or spreadsheets):
 
 ```bash
-homescout export -config /etc/homescout/config.yaml -days 7 -format json
-homescout export -config /etc/homescout/config.yaml -days 30 -format csv
+homescout --config /etc/homescout/config.yaml --export-days 7 --format json
+homescout --config /etc/homescout/config.yaml --export-days 30 --format csv
 ```
 
-Defaults: `-days 7`, `-format json`.
+Defaults: `--export-days 7`, `--format json`.
 
 ## Configuration
 
@@ -61,35 +70,29 @@ Example `config.yaml`:
 
 ```yaml
 output_dir: /var/lib/homescout
-subnet: 192.168.1.0/24
-interface: eth0
-ping_concurrency: 64
-ping_timeout_seconds: 1
-lookup_vendors: true
+subnet: auto
+scan_interval_hint: 300
+speedtest_every_n_scans: 12
 retention_days: 30
 speedtest_retention_days: 90
-speedtest_every_n_scans: 48
-known_devices_path: /etc/homescout/known_devices.yaml
-run_speedtest: false
+history_compression_days: 7
+known_devices_file: /etc/homescout/known_devices.yaml
 ```
 
-| Key                        | Purpose                                                            |
-| -------------------------- | ------------------------------------------------------------------ |
-| `output_dir`               | Directory for `current.json`, `history/`, and `speedtests.jsonl`.  |
-| `subnet`                   | CIDR to scan (e.g. `192.168.1.0/24`).                              |
-| `interface`                | Network interface for ARP (optional).                              |
-| `ping_concurrency`         | Max concurrent pings.                                              |
-| `ping_timeout_seconds`     | Ping timeout in seconds.                                           |
-| `lookup_vendors`           | Resolve MAC prefixes to vendor names (local OUI DB).               |
-| `retention_days`           | Days to keep history files.                                        |
-| `speedtest_retention_days` | Days to keep speedtest lines.                                      |
-| `speedtest_every_n_scans`  | Run speedtest every N scans (0 = only when `-with-speedtest`).     |
-| `known_devices_path`       | Optional YAML with friendly names/notes per device.                |
-| `run_speedtest`            | If true, run speedtest on every scan (overrides every-N behavior). |
+| Key                        | Purpose                                                           |
+| -------------------------- | ----------------------------------------------------------------- |
+| `output_dir`               | Directory for `current.json`, `history/`, and `speedtests.jsonl`. |
+| `subnet`                   | CIDR to scan (e.g. `192.168.1.0/24`) or `auto` to detect.         |
+| `scan_interval_hint`       | Scan cadence in seconds (metadata only).                          |
+| `speedtest_every_n_scans`  | Run speedtest every N scans.                                      |
+| `retention_days`           | Days to keep history files.                                       |
+| `speedtest_retention_days` | Days to keep speedtest lines.                                     |
+| `history_compression_days` | Gzip history files older than N days (0 disables).                |
+| `known_devices_file`       | Optional YAML with friendly names/notes per device.               |
 
 ### Known devices
 
-Optional metadata (names, notes) is merged into scan output from a file at `known_devices_path`. Entries can use `mac`, `ip`, `name`, `notes`, `hostname`, or `vendor`.
+Optional metadata (names, notes, vendor overrides) is merged into scan output from a file at `known_devices_file`. Entries can use `mac`, `ip`, `name`, `notes`, `hostname`, or `vendor`. MAC entries take precedence.
 
 Example `/etc/homescout/known_devices.yaml`:
 
@@ -98,21 +101,23 @@ devices:
   - mac: "AA:BB:CC:DD:EE:FF"
     name: "Living Room TV"
     notes: "Reserved DHCP lease"
+    vendor: "Samsung Electronics"
   - ip: "192.168.1.20"
     name: "NAS"
-    notes: "Synology"
+    hostname: "nas.local"
 ```
 
-Vendor lookups use an embedded, trimmed IEEE OUI database (no network calls).
+Vendor lookups use an embedded IEEE OUI database (no network calls).
 
 ## Deployment
 
 ### Cron
 
-Run a scan every 10 minutes (speedtest frequency is controlled by `speedtest_every_n_scans` in config):
+Run a scan every 5 minutes and speedtest hourly:
 
 ```cron
-*/10 * * * * /usr/local/bin/homescout -config /etc/homescout/config.yaml
+*/5 * * * * /usr/local/bin/homescout --config /etc/homescout/config.yaml >> /var/log/homescout.log 2>&1
+0 * * * * /usr/local/bin/homescout --config /etc/homescout/config.yaml --with-speedtest >> /var/log/homescout.log 2>&1
 ```
 
 ### systemd
@@ -121,24 +126,24 @@ Run a scan every 10 minutes (speedtest frequency is controlled by `speedtest_eve
 
 ```ini
 [Unit]
-Description=HomeScout scan
+Description=Homescout scan
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/homescout -config /etc/homescout/config.yaml
+ExecStart=/usr/local/bin/homescout --config /etc/homescout/config.yaml
 ```
 
 `/etc/systemd/system/homescout.timer`:
 
 ```ini
 [Unit]
-Description=Run homescout every 10 minutes
+Description=Run homescout every 5 minutes
 
 [Timer]
 OnBootSec=2m
-OnUnitActiveSec=10m
+OnUnitActiveSec=5m
 Persistent=true
 
 [Install]
@@ -169,24 +174,30 @@ Builds and installs to `/usr/local/bin/homescout`.
   rsync -avz /var/lib/homescout/ user@server:/srv/homescout/
   ```
 
-## Example queries
+## Analysis examples
 
-List currently reachable devices:
+Last 7 days of download Mbps:
 
 ```bash
-jq -r '.devices[] | select(.reachable) | "\(.ip) \(.mac) \(.vendor) \(.name)"' /var/lib/homescout/current.json
+tail -n 168 /var/lib/homescout/speedtests.jsonl | jq -s '.[].download_mbps'
 ```
 
-Devices seen in history (e.g. last 24 hours via one day’s file):
+Average download over all speedtests:
 
 ```bash
-jq -r '.devices[]? | "\(.ip) \(.mac) \(.vendor) \(.name)"' /var/lib/homescout/history/2025-02-03.jsonl | sort -u
+jq -s 'map(.download_mbps) | add/length' /var/lib/homescout/speedtests.jsonl
 ```
 
-Summarize speedtest history (latency ms, download/upload Mbps):
+Filter by date:
 
 ```bash
-jq -r '"\(.timestamp) latency=\(.result.latency_ms)ms down=\(.result.download_bps/1e6) up=\(.result.upload_bps/1e6) Mbps \(.result.server)"' /var/lib/homescout/speedtests.jsonl
+grep "2026-02-0[1-7]" /var/lib/homescout/speedtests.jsonl
+```
+
+Export speedtests:
+
+```bash
+homescout --export-days 30 --format csv > speedtests.csv
 ```
 
 ## Build and test

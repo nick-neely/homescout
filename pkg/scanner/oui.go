@@ -709,12 +709,11 @@ func loadOUIDatabase() {
 		if len(row) < 2 {
 			continue
 		}
-		prefix := strings.TrimSpace(row[0])
+		prefix := normalizeOUI(row[0])
 		vendor := strings.TrimSpace(row[1])
 		if prefix == "" || vendor == "" {
 			continue
 		}
-		prefix = strings.ToUpper(prefix)
 		if len(prefix) < 6 {
 			continue
 		}
@@ -723,8 +722,27 @@ func loadOUIDatabase() {
 	ouiMap = entries
 }
 
-func normalizeMAC(mac string) string {
-	normalized := strings.ToUpper(mac)
+func loadOUI() map[string]string {
+	ouiOnce.Do(loadOUIDatabase)
+	if ouiErr != nil || len(ouiMap) == 0 {
+		return map[string]string{}
+	}
+	return ouiMap
+}
+
+func ouiVendor(mac string, lookup map[string]string) string {
+	if mac == "" || len(lookup) == 0 {
+		return ""
+	}
+	normalized := normalizeOUI(mac)
+	if len(normalized) < 6 {
+		return ""
+	}
+	return lookup[normalized[:6]]
+}
+
+func normalizeOUI(mac string) string {
+	normalized := strings.ToUpper(strings.TrimSpace(mac))
 	normalized = strings.ReplaceAll(normalized, ":", "")
 	normalized = strings.ReplaceAll(normalized, "-", "")
 	normalized = strings.ReplaceAll(normalized, ".", "")

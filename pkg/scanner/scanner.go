@@ -5,295 +5,334 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os/exec"
-	"regexp"
 	"runtime"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"homescout/pkg/output"
 )
 
-var ErrNoNetwork = errors.New("no active network interface")
+var ErrNoNetwork = errors.New("no network interface detected")
 
-const (
-	defaultPingConcurrency = 64
-	defaultPingTimeout     = 1 * time.Second
-)
-
-type Config struct {
-	Interface       string
-	Subnet          string
-	PingConcurrency int
-	PingTimeout     time.Duration
-	LookupVendors   bool
+// KnownDevice represents a friendly mapping.
+type KnownDevice struct {
+	MAC      string
+	IP       string
+	Name     string
+	Notes    string
+	Hostname string
+	Vendor   string
 }
 
-type Device struct {
-	IP        string `json:"ip"`
-	MAC       string `json:"mac,omitempty"`
-	Hostname  string `json:"hostname,omitempty"`
-	Vendor    string `json:"vendor,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Notes     string `json:"notes,omitempty"`
-	Reachable bool   `json:"reachable"`
+type ScanResult struct {
+	Devices   []output.Device
+	Subnet    string
+	LocalIP   string
+	Duration  time.Duration
+	Stats     output.Stats
+	DeviceMap map[string]output.Device
 }
 
-type Result struct {
-	ScannedAt time.Time `json:"scanned_at"`
-	Network   string    `json:"network"`
-	Devices   []Device  `json:"devices"`
-}
-
-type Scanner struct {
-	cfg Config
-}
-
-func New(cfg Config) *Scanner {
-	if cfg.PingConcurrency <= 0 {
-		cfg.PingConcurrency = defaultPingConcurrency
+func Scan(ctx context.Context, subnet string, known []KnownDevice, previous *output.Snapshot) (ScanResult, error) {
+	if runtime.GOOS == "windows" {
+		return ScanResult{}, errors.New("scanner not supported on windows")
 	}
-	if cfg.PingTimeout <= 0 {
-		cfg.PingTimeout = defaultPingTimeout
-	}
-	return &Scanner{cfg: cfg}
-}
 
-func (s *Scanner) Scan(ctx context.Context) (Result, error) {
-	var ipNet *net.IPNet
-	if s.cfg.Subnet != "" {
-		_, parsed, err := net.ParseCIDR(s.cfg.Subnet)
-		if err != nil {
-			return Result{}, err
-		}
-		ipNet = parsed
-	} else {
-		_, detected, err := pickInterface(s.cfg.Interface)
-		if err != nil {
-			return Result{}, err
-		}
-		if detected == nil {
-			return Result{}, ErrNoNetwork
-		}
-		ipNet = detected
-	}
-	addresses, err := hostsInCIDR(ipNet)
+	localIP, detectedSubnet, err := detectLocalIP(subnet)
 	if err != nil {
-		return Result{}, err
+		return ScanResult{}, err
+	}
+	if subnet == "auto" {
+		subnet = detectedSubnet
 	}
 
-	reachable := s.pingSweep(ctx, addresses)
-	arpEntries := readARPTable(s.cfg.Interface)
+	start := time.Now()
+	arpEntries := arpScan(ctx)
+	responsive := pingSweep(ctx, subnet)
 
-	devices := mergeDevices(reachable, arpEntries, s.cfg.LookupVendors)
+	knownMap := mapKnownDevices(known)
+	previousMap := buildPreviousMap(previous)
+
+	devices := mergeResults(responsive, arpEntries, knownMap, previousMap)
+	stats := computeStats(devices, previousMap)
+
+	return ScanResult{
+		Devices:   devices,
+		Subnet:    subnet,
+		LocalIP:   localIP,
+		Duration:  time.Since(start),
+		Stats:     stats,
+		DeviceMap: previousMap,
+	}, nil
+}
+
+func detectLocalIP(subnet string) (string, string, error) {
+	localIP, detectedSubnet, err := detectLocalIPFromSystem()
+	if err != nil {
+		return "", "", err
+	}
+	if subnet != "auto" {
+		_, _, err := net.ParseCIDR(subnet)
+		if err != nil {
+			return "", "", fmt.Errorf("parse subnet: %w", err)
+		}
+		return localIP, subnet, nil
+	}
+	return localIP, detectedSubnet, nil
+}
+
+func detectLocalIPFromSystem() (string, string, error) {
+	cmd := exec.Command("ip", "-4", "addr", "show")
+	output, err := cmd.Output()
+	if err != nil {
+		return "", "", fmt.Errorf("detect subnet: %w", err)
+	}
+
+	scanner := bufio.NewScanner(strings.NewReader(string(output)))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if strings.HasPrefix(line, "inet ") {
+			fields := strings.Fields(line)
+			if len(fields) < 2 {
+				continue
+			}
+			cidr := fields[1]
+			if strings.HasPrefix(cidr, "127.") {
+				continue
+			}
+			ip, _, err := net.ParseCIDR(cidr)
+			if err != nil {
+				continue
+			}
+			return ip.String(), cidr, nil
+		}
+	}
+	return "", "", ErrNoNetwork
+}
+
+func arpScan(ctx context.Context) map[string]string {
+	entries := make(map[string]string)
+	if runtime.GOOS == "windows" {
+		return entries
+	}
+
+	commands := [][]string{
+		{"ip", "neigh"},
+		{"arp", "-an"},
+	}
+
+	for _, args := range commands {
+		cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+		out, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		parseARPOutput(string(out), entries)
+		if len(entries) > 0 {
+			break
+		}
+	}
+	if len(entries) == 0 {
+		log.Printf("arp scan produced no entries")
+	}
+	return entries
+}
+
+func parseARPOutput(output string, entries map[string]string) {
+	scanner := bufio.NewScanner(strings.NewReader(output))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "lladdr") {
+			fields := strings.Fields(line)
+			if len(fields) < 5 {
+				continue
+			}
+			ip := fields[0]
+			mac := fields[4]
+			entries[ip] = normalizeMAC(mac)
+			continue
+		}
+		if strings.HasPrefix(line, "?") && strings.Contains(line, " at ") {
+			parts := strings.Split(line, " ")
+			if len(parts) < 4 {
+				continue
+			}
+			ip := strings.Trim(parts[1], "()")
+			mac := parts[3]
+			entries[ip] = normalizeMAC(mac)
+		}
+	}
+}
+
+func pingSweep(ctx context.Context, subnet string) map[string]int64 {
+	responsive := make(map[string]int64)
+	_, cidr, err := net.ParseCIDR(subnet)
+	if err != nil {
+		return responsive
+	}
+
+	ips := hosts(cidr)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	semaphore := make(chan struct{}, 64)
+
+	for _, ip := range ips {
+		wg.Add(1)
+		go func(ip string) {
+			defer wg.Done()
+			select {
+			case semaphore <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-semaphore }()
+
+			start := time.Now()
+			cmd := exec.CommandContext(ctx, "ping", "-c", "1", "-W", "1", ip)
+			if err := cmd.Run(); err != nil {
+				return
+			}
+			latency := time.Since(start).Milliseconds()
+
+			mu.Lock()
+			responsive[ip] = latency
+			mu.Unlock()
+		}(ip)
+	}
+
+	wg.Wait()
+	return responsive
+}
+
+func hosts(cidr *net.IPNet) []string {
+	var ips []string
+	ip := cidr.IP.To4()
+	if ip == nil {
+		return ips
+	}
+	mask := cidr.Mask
+	network := ip.Mask(mask)
+	broadcast := make(net.IP, len(network))
+	copy(broadcast, network)
+	for i := range broadcast {
+		broadcast[i] |= ^mask[i]
+	}
+
+	for ip := incrementIP(network); !ip.Equal(broadcast); ip = incrementIP(ip) {
+		ips = append(ips, ip.String())
+	}
+	return ips
+}
+
+func incrementIP(ip net.IP) net.IP {
+	dup := make(net.IP, len(ip))
+	copy(dup, ip)
+	for i := len(dup) - 1; i >= 0; i-- {
+		dup[i]++
+		if dup[i] != 0 {
+			break
+		}
+	}
+	return dup
+}
+
+func mergeResults(responsive map[string]int64, arpEntries map[string]string, known map[string]KnownDevice, previous map[string]output.Device) []output.Device {
+	vendorLookup := loadOUI()
+	seen := make(map[string]bool)
+	var devices []output.Device
+
+	for ip, latency := range responsive {
+		mac := arpEntries[ip]
+		vendor := ouiVendor(mac, vendorLookup)
+		device := buildDevice(ip, mac, vendor, "online", latency, known, previous)
+		devices = append(devices, device)
+		seen[ip] = true
+	}
+
+	for ip, mac := range arpEntries {
+		if seen[ip] {
+			continue
+		}
+		vendor := ouiVendor(mac, vendorLookup)
+		device := buildDevice(ip, mac, vendor, "offline", 0, known, previous)
+		devices = append(devices, device)
+	}
+
+	for _, device := range previous {
+		if _, ok := arpEntries[device.IP]; ok {
+			continue
+		}
+		if _, ok := responsive[device.IP]; ok {
+			continue
+		}
+		device.Status = "offline"
+		device.LastSeen = time.Now().UTC()
+		devices = append(devices, device)
+	}
+
 	sort.Slice(devices, func(i, j int) bool {
 		return devices[i].IP < devices[j].IP
 	})
 
-	return Result{
-		ScannedAt: time.Now().UTC(),
-		Network:   ipNet.String(),
-		Devices:   devices,
-	}, nil
+	return devices
 }
 
-func pickInterface(name string) (*net.Interface, *net.IPNet, error) {
-	var ifaces []net.Interface
-	if name != "" {
-		iface, err := net.InterfaceByName(name)
-		if err != nil {
-			return nil, nil, err
+func buildDevice(ip, mac, vendor, status string, latency int64, known map[string]KnownDevice, previous map[string]output.Device) output.Device {
+	key := deviceKey(ip, mac)
+	device, found := previous[key]
+	if !found {
+		device = output.Device{
+			IP:        ip,
+			MAC:       mac,
+			Vendor:    vendor,
+			Status:    status,
+			FirstSeen: time.Now().UTC(),
+			LastSeen:  time.Now().UTC(),
+			TimesSeen: 1,
 		}
-		ifaces = []net.Interface{*iface}
 	} else {
-		all, err := net.Interfaces()
-		if err != nil {
-			return nil, nil, err
+		device.LastSeen = time.Now().UTC()
+		device.Status = status
+		if status == "online" {
+			device.TimesSeen++
 		}
-		ifaces = all
-	}
-
-	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
+		if device.MAC == "" {
+			device.MAC = mac
 		}
-		addrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-		for _, addr := range addrs {
-			ipNet, ok := addr.(*net.IPNet)
-			if !ok || ipNet.IP == nil {
-				continue
-			}
-			ipv4 := ipNet.IP.To4()
-			if ipv4 == nil {
-				continue
-			}
-			return &iface, &net.IPNet{IP: ipv4, Mask: ipNet.Mask}, nil
+		if device.Vendor == "" {
+			device.Vendor = vendor
 		}
 	}
-	return nil, nil, ErrNoNetwork
-}
 
-func hostsInCIDR(ipNet *net.IPNet) ([]net.IP, error) {
-	if ipNet == nil {
-		return nil, errors.New("missing network")
-	}
-	ip := ipNet.IP.Mask(ipNet.Mask)
-	var hosts []net.IP
-	for ip := ip; ipNet.Contains(ip); ip = nextIP(ip) {
-		copyIP := make(net.IP, len(ip))
-		copy(copyIP, ip)
-		hosts = append(hosts, copyIP)
-	}
-	if len(hosts) <= 2 {
-		return nil, fmt.Errorf("network too small: %s", ipNet.String())
-	}
-	return hosts[1 : len(hosts)-1], nil
-}
-
-func nextIP(ip net.IP) net.IP {
-	next := make(net.IP, len(ip))
-	copy(next, ip)
-	for j := len(next) - 1; j >= 0; j-- {
-		next[j]++
-		if next[j] != 0 {
-			break
+	device.ResponseTimeMS = latency
+	device.Hostname = resolveHostname(ip)
+	if knownDevice, ok := known[key]; ok {
+		if knownDevice.Name != "" {
+			device.FriendlyName = knownDevice.Name
+		}
+		if knownDevice.Notes != "" {
+			device.Notes = knownDevice.Notes
+		}
+		if knownDevice.Hostname != "" && device.Hostname == "" {
+			device.Hostname = knownDevice.Hostname
+		}
+		if knownDevice.Vendor != "" && (device.Vendor == "" || strings.EqualFold(device.Vendor, "unknown")) {
+			device.Vendor = knownDevice.Vendor
 		}
 	}
-	return next
+
+	return device
 }
 
-func (s *Scanner) pingSweep(ctx context.Context, hosts []net.IP) map[string]bool {
-	limit := s.cfg.PingConcurrency
-	sem := make(chan struct{}, limit)
-	results := make(map[string]bool)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-
-	for _, host := range hosts {
-		ip := host.String()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			if pingHost(ctx, ip, s.cfg.PingTimeout) {
-				mu.Lock()
-				results[ip] = true
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	return results
-}
-
-func pingHost(ctx context.Context, ip string, timeout time.Duration) bool {
-	if runtime.GOOS == "windows" {
-		return false
-	}
-	seconds := int(timeout.Seconds())
-	if seconds <= 0 {
-		seconds = 1
-	}
-	cmd := exec.CommandContext(ctx, "ping", "-c", "1", "-W", fmt.Sprintf("%d", seconds), ip)
-	if err := cmd.Run(); err != nil {
-		return false
-	}
-	return true
-}
-
-type arpEntry struct {
-	IP  string
-	MAC string
-}
-
-var (
-	arpIPNeighRegex = regexp.MustCompile(`^(?P<ip>\S+)\s+dev\s+\S+\s+lladdr\s+(?P<mac>[0-9a-f:]{17})`)
-	arpArpRegex     = regexp.MustCompile(`\((?P<ip>\S+)\)\s+at\s+(?P<mac>[0-9a-f:]{17})`)
-)
-
-func readARPTable(iface string) []arpEntry {
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	entries, err := readIPNeigh()
-	if err == nil {
-		return entries
-	}
-	return readARP()
-}
-
-func readIPNeigh() ([]arpEntry, error) {
-	cmd := exec.Command("ip", "neigh")
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, err
-	}
-	return parseARPOutput(string(output), arpIPNeighRegex)
-}
-
-func readARP() []arpEntry {
-	cmd := exec.Command("arp", "-an")
-	output, err := cmd.Output()
-	if err != nil {
-		return nil
-	}
-	entries, _ := parseARPOutput(string(output), arpArpRegex)
-	return entries
-}
-
-func parseARPOutput(raw string, regex *regexp.Regexp) ([]arpEntry, error) {
-	var entries []arpEntry
-	scanner := bufio.NewScanner(strings.NewReader(raw))
-	for scanner.Scan() {
-		line := strings.ToLower(scanner.Text())
-		match := regex.FindStringSubmatch(line)
-		if len(match) == 0 {
-			continue
-		}
-		ip := match[regex.SubexpIndex("ip")]
-		mac := match[regex.SubexpIndex("mac")]
-		entries = append(entries, arpEntry{IP: ip, MAC: mac})
-	}
-	return entries, scanner.Err()
-}
-
-func mergeDevices(reachable map[string]bool, arp []arpEntry, lookupVendors bool) []Device {
-	devices := make(map[string]*Device)
-	for ip := range reachable {
-		devices[ip] = &Device{IP: ip, Reachable: true}
-	}
-	for _, entry := range arp {
-		device, ok := devices[entry.IP]
-		if !ok {
-			device = &Device{IP: entry.IP}
-			devices[entry.IP] = device
-		}
-		device.MAC = entry.MAC
-		if lookupVendors {
-			device.Vendor = lookupVendor(entry.MAC)
-		}
-	}
-	for _, device := range devices {
-		device.Hostname = reverseDNS(device.IP)
-	}
-
-	var list []Device
-	for _, device := range devices {
-		list = append(list, *device)
-	}
-	return list
-}
-
-func reverseDNS(ip string) string {
+func resolveHostname(ip string) string {
 	addrs, err := net.LookupAddr(ip)
 	if err != nil || len(addrs) == 0 {
 		return ""
@@ -301,18 +340,71 @@ func reverseDNS(ip string) string {
 	return strings.TrimSuffix(addrs[0], ".")
 }
 
-func lookupVendor(mac string) string {
-	prefix := normalizeMAC(mac)
-	if len(prefix) < 6 {
-		return ""
+func deviceKey(ip, mac string) string {
+	if mac != "" {
+		return normalizeMAC(mac)
 	}
-	prefix = prefix[:6]
-	ouiOnce.Do(loadOUIDatabase)
-	if ouiErr != nil {
-		return ""
+	return ip
+}
+
+func normalizeMAC(mac string) string {
+	return strings.ToLower(strings.ReplaceAll(mac, "-", ":"))
+}
+
+func buildPreviousMap(previous *output.Snapshot) map[string]output.Device {
+	mapByKey := make(map[string]output.Device)
+	if previous == nil {
+		return mapByKey
 	}
-	if vendor, ok := ouiMap[prefix]; ok {
-		return vendor
+	for _, device := range previous.Devices {
+		key := deviceKey(device.IP, device.MAC)
+		mapByKey[key] = device
 	}
-	return "Unknown"
+	return mapByKey
+}
+
+func mapKnownDevices(known []KnownDevice) map[string]KnownDevice {
+	mapping := make(map[string]KnownDevice)
+	for _, device := range known {
+		key := deviceKey(device.IP, device.MAC)
+		mapping[key] = device
+	}
+	return mapping
+}
+
+func computeStats(devices []output.Device, previous map[string]output.Device) output.Stats {
+	var totalResponse int64
+	var responseCount int
+	newDevices := 0
+	offline := 0
+	allSeen := make(map[string]bool)
+	for key := range previous {
+		allSeen[key] = true
+	}
+
+	for _, device := range devices {
+		key := deviceKey(device.IP, device.MAC)
+		allSeen[key] = true
+		if _, ok := previous[key]; !ok {
+			newDevices++
+		}
+		if device.Status == "offline" {
+			offline++
+		} else if device.ResponseTimeMS > 0 {
+			responseCount++
+			totalResponse += device.ResponseTimeMS
+		}
+	}
+
+	avgResponse := 0.0
+	if responseCount > 0 {
+		avgResponse = float64(totalResponse) / float64(responseCount)
+	}
+
+	return output.Stats{
+		TotalDevicesEverSeen: len(allSeen),
+		NewDevicesThisScan:   newDevices,
+		OfflineDevices:       offline,
+		AvgResponseTimeMS:    avgResponse,
+	}
 }

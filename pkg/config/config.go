@@ -2,130 +2,68 @@ package config
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 )
 
-const envPrefix = "HOMESCOUT_"
+const (
+	defaultOutputDir             = "/var/lib/homescout"
+	defaultSubnet                = "auto"
+	defaultScanIntervalHint      = 300
+	defaultSpeedtestEveryNScans  = 12
+	defaultRetentionDays         = 30
+	defaultSpeedtestRetention    = 90
+	defaultKnownDevicesFile      = "/etc/homescout/known_devices.yaml"
+	defaultHistoryCompressionAge = 7
+)
 
+// Config holds runtime settings.
 type Config struct {
-	OutputDir              string `yaml:"output_dir"`
-	Subnet                 string `yaml:"subnet"`
-	SpeedtestEveryNScans   int    `yaml:"speedtest_every_n_scans"`
-	RetentionDays          int    `yaml:"retention_days"`
-	SpeedtestRetentionDays int    `yaml:"speedtest_retention_days"`
-	KnownDevicesPath       string `yaml:"known_devices_path"`
-	Interface              string `yaml:"interface"`
-	PingConcurrency        int    `yaml:"ping_concurrency"`
-	PingTimeoutSeconds     int    `yaml:"ping_timeout_seconds"`
-	LookupVendors          bool   `yaml:"lookup_vendors"`
-	RunSpeedtest           bool   `yaml:"run_speedtest"`
+	OutputDir              string
+	Subnet                 string
+	ScanIntervalHint       time.Duration
+	SpeedtestEveryNScans   int
+	RetentionDays          int
+	SpeedtestRetentionDays int
+	KnownDevicesFile       string
+	HistoryCompressionDays int
 }
 
-func Default() Config {
-	return Config{
-		OutputDir:              "data",
-		PingConcurrency:        64,
-		PingTimeoutSeconds:     1,
-		LookupVendors:          true,
-		RetentionDays:          30,
-		SpeedtestRetentionDays: 90,
+// LoadConfig loads configuration from a YAML-like file and environment overrides.
+func LoadConfig(path string) (Config, error) {
+	cfg := Config{
+		OutputDir:              defaultOutputDir,
+		Subnet:                 defaultSubnet,
+		ScanIntervalHint:       time.Duration(defaultScanIntervalHint) * time.Second,
+		SpeedtestEveryNScans:   defaultSpeedtestEveryNScans,
+		RetentionDays:          defaultRetentionDays,
+		SpeedtestRetentionDays: defaultSpeedtestRetention,
+		KnownDevicesFile:       defaultKnownDevicesFile,
+		HistoryCompressionDays: defaultHistoryCompressionAge,
 	}
-}
 
-func Load(path string) (Config, error) {
-	cfg := Default()
 	if path != "" {
-		payload, err := os.Open(path)
-		if err != nil {
-			return Config{}, err
+		if err := loadYAML(path, &cfg); err != nil {
+			return cfg, err
 		}
-		defer payload.Close()
-		parsed, err := parseYAML(payload)
-		if err != nil {
-			return Config{}, err
-		}
-		applyYAML(&cfg, parsed)
 	}
-	if err := applyEnv(&cfg); err != nil {
-		return Config{}, err
-	}
+
+	applyEnv(&cfg)
 	return cfg, nil
 }
 
-func applyEnv(cfg *Config) error {
-	if value, ok := lookupEnv("OUTPUT_DIR"); ok {
-		cfg.OutputDir = value
+func loadYAML(path string, cfg *Config) error {
+	file, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		return err
 	}
-	if value, ok := lookupEnv("SUBNET"); ok {
-		cfg.Subnet = value
-	}
-	if value, ok := lookupEnv("SPEEDTEST_EVERY_N_SCANS"); ok {
-		parsed, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("parse %sSPEEDTEST_EVERY_N_SCANS: %w", envPrefix, err)
-		}
-		cfg.SpeedtestEveryNScans = parsed
-	}
-	if value, ok := lookupEnv("RETENTION_DAYS"); ok {
-		parsed, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("parse %sRETENTION_DAYS: %w", envPrefix, err)
-		}
-		cfg.RetentionDays = parsed
-	}
-	if value, ok := lookupEnv("SPEEDTEST_RETENTION_DAYS"); ok {
-		parsed, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("parse %sSPEEDTEST_RETENTION_DAYS: %w", envPrefix, err)
-		}
-		cfg.SpeedtestRetentionDays = parsed
-	}
-	if value, ok := lookupEnv("KNOWN_DEVICES_PATH"); ok {
-		cfg.KnownDevicesPath = value
-	}
-	if value, ok := lookupEnv("INTERFACE"); ok {
-		cfg.Interface = value
-	}
-	if value, ok := lookupEnv("PING_CONCURRENCY"); ok {
-		parsed, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("parse %sPING_CONCURRENCY: %w", envPrefix, err)
-		}
-		cfg.PingConcurrency = parsed
-	}
-	if value, ok := lookupEnv("PING_TIMEOUT_SECONDS"); ok {
-		parsed, err := strconv.Atoi(value)
-		if err != nil {
-			return fmt.Errorf("parse %sPING_TIMEOUT_SECONDS: %w", envPrefix, err)
-		}
-		cfg.PingTimeoutSeconds = parsed
-	}
-	if value, ok := lookupEnv("LOOKUP_VENDORS"); ok {
-		parsed, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("parse %sLOOKUP_VENDORS: %w", envPrefix, err)
-		}
-		cfg.LookupVendors = parsed
-	}
-	if value, ok := lookupEnv("RUN_SPEEDTEST"); ok {
-		parsed, err := strconv.ParseBool(value)
-		if err != nil {
-			return fmt.Errorf("parse %sRUN_SPEEDTEST: %w", envPrefix, err)
-		}
-		cfg.RunSpeedtest = parsed
-	}
-	return nil
-}
+	defer file.Close()
 
-func lookupEnv(key string) (string, bool) {
-	return os.LookupEnv(envPrefix + key)
-}
-
-func parseYAML(file *os.File) (map[string]string, error) {
-	parsed := make(map[string]string)
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -138,61 +76,93 @@ func parseYAML(file *os.File) (map[string]string, error) {
 		}
 		key := strings.TrimSpace(parts[0])
 		value := strings.TrimSpace(parts[1])
-		value = strings.Trim(value, `"'`)
-		parsed[key] = value
+		setValue(cfg, key, value)
 	}
+
 	if err := scanner.Err(); err != nil {
-		return nil, err
+		return fmt.Errorf("read config: %w", err)
 	}
-	return parsed, nil
+
+	return nil
 }
 
-func applyYAML(cfg *Config, values map[string]string) {
-	if value, ok := values["output_dir"]; ok {
+func setValue(cfg *Config, key, value string) {
+	switch key {
+	case "output_dir":
 		cfg.OutputDir = value
-	}
-	if value, ok := values["subnet"]; ok {
+	case "subnet":
 		cfg.Subnet = value
+	case "scan_interval_hint":
+		if seconds, err := strconv.Atoi(value); err == nil {
+			cfg.ScanIntervalHint = time.Duration(seconds) * time.Second
+		}
+	case "speedtest_every_n_scans":
+		if num, err := strconv.Atoi(value); err == nil {
+			cfg.SpeedtestEveryNScans = num
+		}
+	case "retention_days":
+		if days, err := strconv.Atoi(value); err == nil {
+			cfg.RetentionDays = days
+		}
+	case "speedtest_retention_days":
+		if days, err := strconv.Atoi(value); err == nil {
+			cfg.SpeedtestRetentionDays = days
+		}
+	case "known_devices_file":
+		cfg.KnownDevicesFile = value
+	case "history_compression_days":
+		if days, err := strconv.Atoi(value); err == nil {
+			cfg.HistoryCompressionDays = days
+		}
 	}
-	if value, ok := values["speedtest_every_n_scans"]; ok {
+}
+
+func applyEnv(cfg *Config) {
+	getEnvString(&cfg.OutputDir, "HOMESCOUT_OUTPUT_DIR")
+	getEnvString(&cfg.Subnet, "HOMESCOUT_SUBNET")
+	getEnvDurationSeconds(&cfg.ScanIntervalHint, "HOMESCOUT_SCAN_INTERVAL_HINT")
+	getEnvInt(&cfg.SpeedtestEveryNScans, "HOMESCOUT_SPEEDTEST_EVERY_N_SCANS")
+	getEnvInt(&cfg.RetentionDays, "HOMESCOUT_RETENTION_DAYS")
+	getEnvInt(&cfg.SpeedtestRetentionDays, "HOMESCOUT_SPEEDTEST_RETENTION_DAYS")
+	getEnvString(&cfg.KnownDevicesFile, "HOMESCOUT_KNOWN_DEVICES_FILE")
+	getEnvInt(&cfg.HistoryCompressionDays, "HOMESCOUT_HISTORY_COMPRESSION_DAYS")
+}
+
+func getEnvString(target *string, key string) {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+		*target = value
+	}
+}
+
+func getEnvInt(target *int, key string) {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 		if parsed, err := strconv.Atoi(value); err == nil {
-			cfg.SpeedtestEveryNScans = parsed
+			*target = parsed
 		}
 	}
-	if value, ok := values["retention_days"]; ok {
+}
+
+func getEnvDurationSeconds(target *time.Duration, key string) {
+	if value := strings.TrimSpace(os.Getenv(key)); value != "" {
 		if parsed, err := strconv.Atoi(value); err == nil {
-			cfg.RetentionDays = parsed
+			*target = time.Duration(parsed) * time.Second
 		}
 	}
-	if value, ok := values["speedtest_retention_days"]; ok {
-		if parsed, err := strconv.Atoi(value); err == nil {
-			cfg.SpeedtestRetentionDays = parsed
-		}
+}
+
+// Validate performs a quick sanity check on configuration values.
+func (c Config) Validate() error {
+	if c.OutputDir == "" {
+		return errors.New("output_dir is required")
 	}
-	if value, ok := values["known_devices_path"]; ok {
-		cfg.KnownDevicesPath = value
+	if c.SpeedtestEveryNScans <= 0 {
+		return errors.New("speedtest_every_n_scans must be positive")
 	}
-	if value, ok := values["interface"]; ok {
-		cfg.Interface = value
+	if c.RetentionDays <= 0 {
+		return errors.New("retention_days must be positive")
 	}
-	if value, ok := values["ping_concurrency"]; ok {
-		if parsed, err := strconv.Atoi(value); err == nil {
-			cfg.PingConcurrency = parsed
-		}
+	if c.SpeedtestRetentionDays <= 0 {
+		return errors.New("speedtest_retention_days must be positive")
 	}
-	if value, ok := values["ping_timeout_seconds"]; ok {
-		if parsed, err := strconv.Atoi(value); err == nil {
-			cfg.PingTimeoutSeconds = parsed
-		}
-	}
-	if value, ok := values["lookup_vendors"]; ok {
-		if parsed, err := strconv.ParseBool(value); err == nil {
-			cfg.LookupVendors = parsed
-		}
-	}
-	if value, ok := values["run_speedtest"]; ok {
-		if parsed, err := strconv.ParseBool(value); err == nil {
-			cfg.RunSpeedtest = parsed
-		}
-	}
+	return nil
 }
