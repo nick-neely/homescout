@@ -3,45 +3,52 @@ package speedtest
 import (
 	"context"
 	"fmt"
+	"time"
 
-	speedtest "github.com/showwin/speedtest-go/speedtest"
+	"github.com/showwin/speedtest-go/speedtest"
+
+	"homescout/pkg/output"
 )
 
-type Result struct {
-	Latency  float64 `json:"latency_ms"`
-	Jitter   float64 `json:"jitter_ms"`
-	Download float64 `json:"download_bps"`
-	Upload   float64 `json:"upload_bps"`
-	Server   string  `json:"server"`
-}
-
-func Run(ctx context.Context) (Result, error) {
-	_ = ctx
+func Run(ctx context.Context) (*output.SpeedtestResult, error) {
+	client := speedtest.New()
 	user, err := speedtest.FetchUserInfo()
 	if err != nil {
-		return Result{}, fmt.Errorf("fetch user info: %w", err)
+		return nil, fmt.Errorf("fetch user info: %w", err)
 	}
-	serverList, err := speedtest.FetchServers(user)
+	servers, err := client.FetchServers(user)
 	if err != nil {
-		return Result{}, fmt.Errorf("fetch servers: %w", err)
+		return nil, fmt.Errorf("fetch servers: %w", err)
 	}
-	servers, err := serverList.FindServer([]int{})
-	if err != nil {
-		return Result{}, fmt.Errorf("find server: %w", err)
-	}
-	if len(servers) == 0 {
-		return Result{}, fmt.Errorf("no servers found")
-	}
-	server := servers[0]
-	server.PingTest(nil)
-	server.DownloadTest()
-	server.UploadTest()
 
-	return Result{
-		Latency:  server.Latency.Seconds() * 1000,
-		Jitter:   server.Jitter.Seconds() * 1000,
-		Download: server.DLSpeed,
-		Upload:   server.ULSpeed,
-		Server:   server.Name,
-	}, nil
+	targets, err := servers.FindServer([]int{})
+	if err != nil {
+		return nil, fmt.Errorf("find server: %w", err)
+	}
+	if len(targets) == 0 {
+		return nil, fmt.Errorf("no speedtest servers found")
+	}
+
+	server := targets[0]
+	if err := server.PingTestContext(ctx); err != nil {
+		return nil, fmt.Errorf("ping test: %w", err)
+	}
+	if err := server.DownloadTestContext(ctx); err != nil {
+		return nil, fmt.Errorf("download test: %w", err)
+	}
+	if err := server.UploadTestContext(ctx, false); err != nil {
+		return nil, fmt.Errorf("upload test: %w", err)
+	}
+
+	result := &output.SpeedtestResult{
+		Timestamp:    time.Now().UTC(),
+		Server:       fmt.Sprintf("%s, %s (%s)", server.Name, server.Country, server.Sponsor),
+		ServerID:     server.ID,
+		LatencyMS:    server.Latency.Seconds() * 1000,
+		JitterMS:     server.Jitter.Seconds() * 1000,
+		DownloadMbps: server.DLSpeed,
+		UploadMbps:   server.ULSpeed,
+	}
+
+	return result, nil
 }

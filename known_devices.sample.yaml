@@ -1,0 +1,8 @@
+# Known devices mapping
+# Provide MAC or IP with a friendly name.
+
+- mac: "b8:27:eb:aa:bb:cc"
+  name: "Raspberry Pi"
+
+- ip: "192.168.1.42"
+  name: "Basement Printer"

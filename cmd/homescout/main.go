@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
@@ -9,6 +11,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"homescout/pkg/analysis"
@@ -18,239 +24,220 @@ import (
 	"homescout/pkg/speedtest"
 )
 
-type ScanOutput struct {
-	Timestamp time.Time        `json:"timestamp"`
-	Network   string           `json:"network"`
-	Devices   []scanner.Device `json:"devices"`
-}
-
-type SpeedtestOutput struct {
-	Timestamp time.Time        `json:"timestamp"`
-	Result    speedtest.Result `json:"result"`
-}
+const version = "1.0.0"
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
-		log.Fatal(err)
-	}
-}
+	var configPath string
+	var withSpeedtest bool
+	var exportDays int
+	var exportFormat string
 
-func run(args []string) error {
-	if len(args) > 0 && args[0] == "export" {
-		return runExport(args[1:])
-	}
-	return runScan(args)
-}
+	flag.StringVar(&configPath, "config", "", "Path to config YAML")
+	flag.BoolVar(&withSpeedtest, "with-speedtest", false, "Force speedtest run")
+	flag.IntVar(&exportDays, "export-days", 0, "Export last N days of speedtests")
+	flag.StringVar(&exportFormat, "format", "json", "Export format: json or csv")
+	flag.Parse()
 
-func runScan(args []string) error {
-	defaultCfg := config.Default()
-	flags := flag.NewFlagSet("scan", flag.ContinueOnError)
-	configPath := flags.String("config", "", "path to YAML config file")
-	outputDir := flags.String("output-dir", defaultCfg.OutputDir, "output directory")
-	subnet := flags.String("subnet", defaultCfg.Subnet, "subnet CIDR to scan")
-	iface := flags.String("interface", defaultCfg.Interface, "network interface name")
-	pingConcurrency := flags.Int("ping-concurrency", defaultCfg.PingConcurrency, "ping sweep concurrency")
-	pingTimeout := flags.Int("ping-timeout", defaultCfg.PingTimeoutSeconds, "ping timeout in seconds")
-	lookupVendors := flags.Bool("lookup-vendors", defaultCfg.LookupVendors, "lookup MAC vendors")
-	retentionDays := flags.Int("retention-days", defaultCfg.RetentionDays, "days to keep history")
-	speedRetention := flags.Int("speedtest-retention-days", defaultCfg.SpeedtestRetentionDays, "days to keep speedtests")
-	speedtestEvery := flags.Int("speedtest-every-n-scans", defaultCfg.SpeedtestEveryNScans, "run speedtest every N scans")
-	knownDevices := flags.String("known-devices-path", defaultCfg.KnownDevicesPath, "path to known devices file")
-	withSpeedtest := flags.Bool("with-speedtest", false, "run speedtest after scan")
-	speedtestFlag := flags.Bool("speedtest", false, "run speedtest after scan (deprecated)")
-	if err := flags.Parse(args); err != nil {
-		return err
-	}
-
-	setFlags := map[string]bool{}
-	flags.Visit(func(f *flag.Flag) {
-		setFlags[f.Name] = true
-	})
-
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadConfig(configPath)
 	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
+		log.Fatalf("load config: %v", err)
 	}
-
-	if setFlags["output-dir"] {
-		cfg.OutputDir = *outputDir
+	if err := cfg.Validate(); err != nil {
+		log.Fatalf("invalid config: %v", err)
 	}
-	if setFlags["subnet"] {
-		cfg.Subnet = *subnet
-	}
-	if setFlags["interface"] {
-		cfg.Interface = *iface
-	}
-	if setFlags["ping-concurrency"] {
-		cfg.PingConcurrency = *pingConcurrency
-	}
-	if setFlags["ping-timeout"] {
-		cfg.PingTimeoutSeconds = *pingTimeout
-	}
-	if setFlags["lookup-vendors"] {
-		cfg.LookupVendors = *lookupVendors
-	}
-	if setFlags["retention-days"] {
-		cfg.RetentionDays = *retentionDays
-	}
-	if setFlags["speedtest-retention-days"] {
-		cfg.SpeedtestRetentionDays = *speedRetention
-	}
-	if setFlags["speedtest-every-n-scans"] {
-		cfg.SpeedtestEveryNScans = *speedtestEvery
-	}
-	if setFlags["known-devices-path"] {
-		cfg.KnownDevicesPath = *knownDevices
-	}
-
-	forceSpeedtest := cfg.RunSpeedtest
-	if setFlags["with-speedtest"] {
-		forceSpeedtest = *withSpeedtest
-	}
-	if setFlags["speedtest"] {
-		forceSpeedtest = *speedtestFlag
+	if err := output.EnsureDirs(cfg.OutputDir); err != nil {
+		log.Fatalf("prepare output dir: %v", err)
 	}
 
 	ctx := context.Background()
-	scannerClient := scanner.New(scanner.Config{
-		Interface:       cfg.Interface,
-		Subnet:          cfg.Subnet,
-		PingConcurrency: cfg.PingConcurrency,
-		PingTimeout:     time.Duration(cfg.PingTimeoutSeconds) * time.Second,
-		LookupVendors:   cfg.LookupVendors,
-	})
+	if exportDays > 0 {
+		if err := exportSpeedtests(cfg.OutputDir, exportDays, exportFormat); err != nil {
+			log.Fatalf("export speedtests: %v", err)
+		}
+		return
+	}
 
-	result, err := scannerClient.Scan(ctx)
+	knownDevices, err := scanner.LoadKnownDevices(cfg.KnownDevicesFile)
+	if err != nil {
+		log.Printf("known devices not loaded: %v", err)
+	}
+
+	previous, err := output.LoadCurrent(cfg.OutputDir)
+	if err != nil {
+		log.Printf("load current snapshot failed: %v", err)
+	}
+
+	scanResult, err := scanner.Scan(ctx, cfg.Subnet, knownDevices, previous)
 	if err != nil {
 		if errors.Is(err, scanner.ErrNoNetwork) {
-			log.Printf("no network interface detected: %v", err)
-			return nil
+			log.Printf("no network detected; exiting")
+			return
 		}
-		return fmt.Errorf("scan failed: %w", err)
-	}
-	knownDevices, err := scanner.LoadKnownDevices(cfg.KnownDevicesPath)
-	if err != nil {
-		log.Printf("known devices load failed: %v", err)
-	} else {
-		result.Devices = scanner.ApplyKnownDevices(result.Devices, knownDevices)
+		log.Fatalf("scan failed: %v", err)
 	}
 
-	writer, err := output.NewWriter(output.Config{
-		OutputDir:              cfg.OutputDir,
-		HistoryRetentionDays:   cfg.RetentionDays,
-		SpeedtestRetentionDays: cfg.SpeedtestRetentionDays,
-	})
-	if err != nil {
-		return fmt.Errorf("output init failed: %w", err)
-	}
-
-	scanOutput := ScanOutput{
-		Timestamp: result.ScannedAt,
-		Network:   result.Network,
-		Devices:   result.Devices,
-	}
-
-	if err := writer.WriteCurrent(ctx, scanOutput); err != nil {
-		return fmt.Errorf("write current failed: %w", err)
-	}
-	if err := writer.AppendHistory(ctx, scanOutput, scanOutput.Timestamp); err != nil {
-		return fmt.Errorf("append history failed: %w", err)
-	}
-
-	shouldRunSpeedtest := forceSpeedtest
-	if !shouldRunSpeedtest && cfg.SpeedtestEveryNScans > 0 {
-		count, err := output.CountHistoryEntries(cfg.OutputDir)
-		if err != nil {
-			log.Printf("count history failed: %v", err)
-		} else if count%cfg.SpeedtestEveryNScans == 0 {
-			shouldRunSpeedtest = true
-		}
-	}
-
-	if shouldRunSpeedtest {
-		speedResult, err := speedtest.Run(ctx)
+	shouldSpeedtest := withSpeedtest || shouldRunSpeedtest(cfg.OutputDir, cfg.SpeedtestEveryNScans)
+	var speedtestResult *output.SpeedtestResult
+	if shouldSpeedtest {
+		result, err := speedtest.Run(ctx)
 		if err != nil {
 			log.Printf("speedtest failed: %v", err)
-			return nil
-		}
-		speedOutput := SpeedtestOutput{
-			Timestamp: time.Now().UTC(),
-			Result:    speedResult,
-		}
-		if err := writer.AppendSpeedtest(ctx, speedOutput, speedOutput.Timestamp); err != nil {
-			log.Printf("append speedtest failed: %v", err)
+		} else {
+			speedtestResult = result
+			if err := output.AppendSpeedtest(cfg.OutputDir, *result); err != nil {
+				log.Printf("append speedtest: %v", err)
+			}
 		}
 	}
-	return nil
+
+	speedtests, err := output.LoadSpeedtests(cfg.OutputDir)
+	if err != nil {
+		log.Printf("load speedtests: %v", err)
+	}
+	if speedtestResult != nil {
+		speedtestResult.Degraded = analysis.Degraded(speedtests, 0.2)
+	}
+
+	rollingAvg := analysis.RollingAverage(speedtests, time.Now().UTC().AddDate(0, 0, -7))
+	percentile95 := analysis.Percentile(speedtests, time.Now().UTC().AddDate(0, 0, -30), 95)
+
+	hostname, _ := os.Hostname()
+	metadata := output.Metadata{
+		Version:           version,
+		ScanID:            newScanID(),
+		ScanType:          "device_scan",
+		Timestamp:         time.Now().UTC(),
+		Hostname:          hostname,
+		TailscaleIP:       tailscaleIP(),
+		LocalIP:           scanResult.LocalIP,
+		SubnetScanned:     scanResult.Subnet,
+		ScanDurationMS:    scanResult.Duration.Milliseconds(),
+		DeviceCount:       len(scanResult.Devices),
+		SpeedtestIncluded: speedtestResult != nil,
+		RollingAvg7D:      rollingAvg,
+		Percentile95:      percentile95,
+	}
+
+	snapshot := output.Snapshot{
+		Metadata:  metadata,
+		Devices:   scanResult.Devices,
+		Speedtest: speedtestResult,
+		Stats:     scanResult.Stats,
+	}
+
+	if err := output.WriteCurrent(cfg.OutputDir, snapshot); err != nil {
+		log.Fatalf("write current snapshot: %v", err)
+	}
+
+	historyRecord := map[string]any{
+		"scan_id":      metadata.ScanID,
+		"timestamp":    metadata.Timestamp,
+		"device_count": metadata.DeviceCount,
+		"devices":      snapshot.Devices,
+		"speedtest":    snapshot.Speedtest,
+	}
+	if err := output.AppendHistory(cfg.OutputDir, historyRecord, metadata.Timestamp); err != nil {
+		log.Printf("append history: %v", err)
+	}
+
+	if err := output.RetainHistory(cfg.OutputDir, cfg.RetentionDays, cfg.HistoryCompressionDays); err != nil {
+		log.Printf("retain history: %v", err)
+	}
+	if err := output.RetainSpeedtests(cfg.OutputDir, cfg.SpeedtestRetentionDays); err != nil {
+		log.Printf("retain speedtests: %v", err)
+	}
 }
 
-func runExport(args []string) error {
-	defaultCfg := config.Default()
-	flags := flag.NewFlagSet("export", flag.ContinueOnError)
-	configPath := flags.String("config", "", "path to YAML config file")
-	outputDir := flags.String("output-dir", defaultCfg.OutputDir, "output directory")
-	days := flags.Int("days", 7, "number of days of speedtest history to export")
-	format := flags.String("format", "json", "output format: csv or json")
-	if err := flags.Parse(args); err != nil {
+func newScanID() string {
+	random := make([]byte, 16)
+	if _, err := rand.Read(random); err != nil {
+		now := time.Now().UnixNano()
+		return fmt.Sprintf("%x", now)
+	}
+	return fmt.Sprintf("%x-%x-%x-%x-%x", random[0:4], random[4:6], random[6:8], random[8:10], random[10:])
+}
+
+func tailscaleIP() string {
+	cmd := exec.Command("tailscale", "ip", "-4")
+	output, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(output))
+}
+
+func shouldRunSpeedtest(baseDir string, everyN int) bool {
+	if everyN <= 0 {
+		return false
+	}
+	count, err := countHistoryLines(baseDir, time.Now().UTC())
+	if err != nil {
+		return false
+	}
+	return count%everyN == 0
+}
+
+func countHistoryLines(baseDir string, timestamp time.Time) (int, error) {
+	path := filepath.Join(baseDir, "history", timestamp.Format("2006-01-02")+".jsonl")
+	file, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 1, nil
+		}
+		return 0, err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	count := 1
+	for scanner.Scan() {
+		count++
+	}
+	return count, scanner.Err()
+}
+
+func exportSpeedtests(baseDir string, days int, format string) error {
+	results, err := output.LoadSpeedtests(baseDir)
+	if err != nil {
 		return err
 	}
-	setFlags := map[string]bool{}
-	flags.Visit(func(f *flag.Flag) {
-		setFlags[f.Name] = true
+	cutoff := time.Now().UTC().AddDate(0, 0, -days)
+	var filtered []output.SpeedtestResult
+	for _, result := range results {
+		if result.Timestamp.After(cutoff) {
+			filtered = append(filtered, result)
+		}
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		return filtered[i].Timestamp.Before(filtered[j].Timestamp)
 	})
 
-	cfg, err := config.Load(*configPath)
-	if err != nil {
-		return fmt.Errorf("failed to load config: %w", err)
-	}
-	if setFlags["output-dir"] {
-		cfg.OutputDir = *outputDir
-	}
-
-	entries, err := analysis.LoadSpeedtests(cfg.OutputDir)
-	if err != nil {
-		return fmt.Errorf("load speedtests: %w", err)
-	}
-	windowed := analysis.FilterSpeedtests(entries, *days, time.Now().UTC())
-
-	switch *format {
-	case "json":
-		encoder := json.NewEncoder(os.Stdout)
-		encoder.SetIndent("", "  ")
-		if err := encoder.Encode(windowed); err != nil {
-			return fmt.Errorf("write json: %w", err)
-		}
+	switch strings.ToLower(format) {
 	case "csv":
 		writer := csv.NewWriter(os.Stdout)
-		if err := writer.Write([]string{
-			"timestamp",
-			"latency_ms",
-			"jitter_ms",
-			"download_bps",
-			"upload_bps",
-			"server",
-		}); err != nil {
-			return fmt.Errorf("write csv header: %w", err)
+		if err := writer.Write([]string{"timestamp", "latency_ms", "jitter_ms", "download_mbps", "upload_mbps", "server", "server_id"}); err != nil {
+			return err
 		}
-		for _, entry := range windowed {
+		for _, result := range filtered {
 			row := []string{
-				entry.Timestamp.Format(time.RFC3339),
-				fmt.Sprintf("%.2f", entry.Result.Latency),
-				fmt.Sprintf("%.2f", entry.Result.Jitter),
-				fmt.Sprintf("%.0f", entry.Result.Download),
-				fmt.Sprintf("%.0f", entry.Result.Upload),
-				entry.Result.Server,
+				result.Timestamp.Format(time.RFC3339),
+				fmt.Sprintf("%.2f", result.LatencyMS),
+				fmt.Sprintf("%.2f", result.JitterMS),
+				fmt.Sprintf("%.2f", result.DownloadMbps),
+				fmt.Sprintf("%.2f", result.UploadMbps),
+				result.Server,
+				result.ServerID,
 			}
 			if err := writer.Write(row); err != nil {
-				return fmt.Errorf("write csv row: %w", err)
+				return err
 			}
 		}
 		writer.Flush()
-		if err := writer.Error(); err != nil {
-			return fmt.Errorf("flush csv: %w", err)
-		}
+		return writer.Error()
 	default:
-		return fmt.Errorf("unsupported format: %s", *format)
+		encoder := json.NewEncoder(os.Stdout)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(filtered)
 	}
-	return nil
 }

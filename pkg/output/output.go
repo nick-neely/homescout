@@ -2,162 +2,244 @@ package output
 
 import (
 	"bufio"
-	"context"
+	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
 
-type Config struct {
-	OutputDir              string
-	HistoryRetentionDays   int
-	SpeedtestRetentionDays int
-}
+const (
+	currentFileName   = "current.json"
+	speedtestFileName = "speedtests.jsonl"
+	historyDirName    = "history"
+)
 
-type Writer struct {
-	cfg Config
-}
-
-func NewWriter(cfg Config) (*Writer, error) {
-	if cfg.OutputDir == "" {
-		cfg.OutputDir = "data"
-	}
-	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Join(cfg.OutputDir, "history"), 0o755); err != nil {
-		return nil, err
-	}
-	return &Writer{cfg: cfg}, nil
-}
-
-func (w *Writer) WriteCurrent(ctx context.Context, v any) error {
-	_ = ctx
-	path := filepath.Join(w.cfg.OutputDir, "current.json")
-	payload, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, payload)
-}
-
-func (w *Writer) AppendHistory(ctx context.Context, v any, timestamp time.Time) error {
-	_ = ctx
-	date := timestamp.UTC().Format("2006-01-02")
-	path := filepath.Join(w.cfg.OutputDir, "history", fmt.Sprintf("%s.jsonl", date))
-	if err := appendJSONLine(path, v); err != nil {
-		return err
-	}
-	return w.pruneHistory(timestamp)
-}
-
-func (w *Writer) AppendSpeedtest(ctx context.Context, v any, timestamp time.Time) error {
-	_ = ctx
-	path := filepath.Join(w.cfg.OutputDir, "speedtests.jsonl")
-	if err := appendJSONLine(path, v); err != nil {
-		return err
-	}
-	return w.pruneSpeedtests(timestamp)
-}
-
-func appendJSONLine(path string, v any) error {
-	payload, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	if _, err := file.Write(append(payload, '\n')); err != nil {
-		return err
+func EnsureDirs(baseDir string) error {
+	historyDir := filepath.Join(baseDir, historyDirName)
+	if err := os.MkdirAll(historyDir, 0o755); err != nil {
+		return fmt.Errorf("create history dir: %w", err)
 	}
 	return nil
 }
 
-func writeFileAtomic(path string, payload []byte) error {
-	dir := filepath.Dir(path)
-	tmpFile, err := os.CreateTemp(dir, "current-*.tmp")
+func WriteCurrent(baseDir string, snapshot Snapshot) error {
+	path := filepath.Join(baseDir, currentFileName)
+	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal current snapshot: %w", err)
 	}
-	defer os.Remove(tmpFile.Name())
-	if _, err := tmpFile.Write(payload); err != nil {
-		_ = tmpFile.Close()
-		return err
-	}
-	if err := tmpFile.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpFile.Name(), path)
+	data = append(data, '\n')
+	return writeFileAtomic(path, data, 0o644)
 }
 
-func (w *Writer) pruneHistory(now time.Time) error {
-	if w.cfg.HistoryRetentionDays <= 0 {
-		return nil
-	}
-	cutoff := now.AddDate(0, 0, -w.cfg.HistoryRetentionDays)
-	entries, err := os.ReadDir(filepath.Join(w.cfg.OutputDir, "history"))
+func AppendHistory(baseDir string, record any, timestamp time.Time) error {
+	filePath := filepath.Join(baseDir, historyDirName, timestamp.Format("2006-01-02")+".jsonl")
+	line, err := json.Marshal(record)
 	if err != nil {
-		return err
+		return fmt.Errorf("marshal history: %w", err)
 	}
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
-		}
-		name := entry.Name()
-		if !strings.HasSuffix(name, ".jsonl") {
-			continue
-		}
-		dateStr := strings.TrimSuffix(name, ".jsonl")
-		date, err := time.Parse("2006-01-02", dateStr)
-		if err != nil {
-			continue
-		}
-		if date.Before(cutoff) {
-			_ = os.Remove(filepath.Join(w.cfg.OutputDir, "history", name))
-		}
-	}
-	return nil
+	line = append(line, '\n')
+	return appendFile(filePath, line)
 }
 
-func (w *Writer) pruneSpeedtests(now time.Time) error {
-	if w.cfg.SpeedtestRetentionDays <= 0 {
-		return nil
-	}
-	path := filepath.Join(w.cfg.OutputDir, "speedtests.jsonl")
-	file, err := os.Open(path)
+func AppendSpeedtest(baseDir string, result SpeedtestResult) error {
+	filePath := filepath.Join(baseDir, speedtestFileName)
+	line, err := json.Marshal(result)
 	if err != nil {
-		return nil
+		return fmt.Errorf("marshal speedtest: %w", err)
+	}
+	line = append(line, '\n')
+	return appendFile(filePath, line)
+}
+
+func LoadCurrent(baseDir string) (*Snapshot, error) {
+	path := filepath.Join(baseDir, currentFileName)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read current snapshot: %w", err)
+	}
+	var snapshot Snapshot
+	if err := json.Unmarshal(data, &snapshot); err != nil {
+		return nil, fmt.Errorf("decode current snapshot: %w", err)
+	}
+	return &snapshot, nil
+}
+
+func LoadSpeedtests(baseDir string) ([]SpeedtestResult, error) {
+	filePath := filepath.Join(baseDir, speedtestFileName)
+	file, err := os.Open(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read speedtests: %w", err)
 	}
 	defer file.Close()
 
-	cutoff := now.AddDate(0, 0, -w.cfg.SpeedtestRetentionDays)
-	var kept []string
+	var results []SpeedtestResult
 	scanner := bufio.NewScanner(file)
-	buf := make([]byte, 0, 64*1024)
-	scanner.Buffer(buf, 1024*1024)
 	for scanner.Scan() {
-		line := scanner.Text()
-		var payload struct {
-			Timestamp time.Time `json:"timestamp"`
-		}
-		if err := json.Unmarshal([]byte(line), &payload); err != nil {
+		var result SpeedtestResult
+		if err := json.Unmarshal(scanner.Bytes(), &result); err != nil {
 			continue
 		}
-		if payload.Timestamp.After(cutoff) {
-			kept = append(kept, line)
+		results = append(results, result)
+	}
+	if err := scanner.Err(); err != nil {
+		return results, fmt.Errorf("scan speedtests: %w", err)
+	}
+	return results, nil
+}
+
+func RetainHistory(baseDir string, retentionDays int, compressDays int) error {
+	if retentionDays <= 0 {
+		return nil
+	}
+	historyDir := filepath.Join(baseDir, historyDirName)
+	entries, err := os.ReadDir(historyDir)
+	if err != nil {
+		return fmt.Errorf("read history dir: %w", err)
+	}
+	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
+	compressCutoff := time.Now().UTC().AddDate(0, 0, -compressDays)
+
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".jsonl.gz") {
+			baseName := strings.TrimSuffix(strings.TrimSuffix(name, ".gz"), ".jsonl")
+			date, err := time.Parse("2006-01-02", baseName)
+			if err != nil {
+				continue
+			}
+			path := filepath.Join(historyDir, name)
+			if date.Before(cutoff) {
+				_ = os.Remove(path)
+				continue
+			}
+			if compressDays > 0 && date.Before(compressCutoff) && strings.HasSuffix(name, ".jsonl") {
+				if err := gzipFile(path); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func RetainSpeedtests(baseDir string, retentionDays int) error {
+	if retentionDays <= 0 {
+		return nil
+	}
+	filePath := filepath.Join(baseDir, speedtestFileName)
+	file, err := os.Open(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read speedtests: %w", err)
+	}
+	defer file.Close()
+
+	cutoff := time.Now().UTC().AddDate(0, 0, -retentionDays)
+	var kept []SpeedtestResult
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		var result SpeedtestResult
+		if err := json.Unmarshal(scanner.Bytes(), &result); err != nil {
+			continue
+		}
+		if result.Timestamp.After(cutoff) {
+			kept = append(kept, result)
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return err
+		return fmt.Errorf("scan speedtests: %w", err)
 	}
-	if len(kept) == 0 {
-		return os.Remove(path)
+
+	sort.Slice(kept, func(i, j int) bool {
+		return kept[i].Timestamp.Before(kept[j].Timestamp)
+	})
+
+	var builder strings.Builder
+	encoder := json.NewEncoder(&builder)
+	for _, result := range kept {
+		if err := encoder.Encode(result); err != nil {
+			return fmt.Errorf("encode speedtests: %w", err)
+		}
 	}
-	return writeFileAtomic(path, []byte(strings.Join(kept, "\n")+"\n"))
+
+	return writeFileAtomic(filePath, []byte(builder.String()), 0o644)
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	temp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return fmt.Errorf("create temp: %w", err)
+	}
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		_ = os.Remove(temp.Name())
+		return fmt.Errorf("write temp: %w", err)
+	}
+	if err := temp.Close(); err != nil {
+		_ = os.Remove(temp.Name())
+		return fmt.Errorf("close temp: %w", err)
+	}
+	if err := os.Chmod(temp.Name(), perm); err != nil {
+		return fmt.Errorf("chmod temp: %w", err)
+	}
+	if err := os.Rename(temp.Name(), path); err != nil {
+		return fmt.Errorf("rename temp: %w", err)
+	}
+	return nil
+}
+
+func appendFile(path string, data []byte) error {
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("open append file: %w", err)
+	}
+	defer file.Close()
+	if _, err := file.Write(data); err != nil {
+		return fmt.Errorf("append write: %w", err)
+	}
+	return nil
+}
+
+func gzipFile(path string) error {
+	input, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("open for gzip: %w", err)
+	}
+	defer input.Close()
+
+	outputPath := path + ".gz"
+	output, err := os.Create(outputPath)
+	if err != nil {
+		return fmt.Errorf("create gzip file: %w", err)
+	}
+	defer output.Close()
+
+	writer := gzip.NewWriter(output)
+	if _, err := io.Copy(writer, input); err != nil {
+		writer.Close()
+		return fmt.Errorf("gzip copy: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("close gzip: %w", err)
+	}
+
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("remove original: %w", err)
+	}
+	return nil
 }
