@@ -240,3 +240,11 @@ homescout --export-days 30 --format csv > speedtests.csv
 make build    # → bin/homescout
 make test     # go test ./...
 ```
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for how to get started and submit changes.
+
+## License
+
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.

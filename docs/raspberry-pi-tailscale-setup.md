@@ -160,6 +160,39 @@ To open the Pi’s share you connect to **Taildrive’s WebDAV server** from the
 **Linux (VPS, server, or other):**  
 Mount via WebDAV with `davfs2` or use a file manager that supports WebDAV (e.g. GNOME Files: “Other Locations” → “Connect to Server”, then `dav://100.100.100.100:8080`), or use command-line tools (e.g. `rclone` or `curl`) to read files from `http://100.100.100.100:8080/<tailnet>/<pi-hostname>/homescout/`.
 
+**Mount with davfs2 (Linux):**
+
+From the machine where you want to access the Pi's share, use the **Pi's Tailscale IP** (e.g. `100.64.0.5` — find it in the Tailscale admin or with `tailscale status` from the Pi). Then:
+
+```bash
+# Install davfs2 (Debian/Ubuntu/Raspberry Pi OS)
+sudo apt update
+sudo apt install davfs2
+
+# Allow your user to mount (optional; then log out and back in)
+sudo usermod -aG davfs2 $USER
+
+# Create a mount point
+mkdir -p ~/taildrive
+
+# Mount the Pi's Taildrive (replace <PI_IP> with the Pi's Tailscale 100.x.x.x)
+mount -t davfs http://<PI_IP>:8080 ~/taildrive
+```
+
+Example if the Pi's Tailscale IP is `100.64.0.5`:
+
+```bash
+mount -t davfs http://100.64.0.5:8080 ~/taildrive
+```
+
+Then open `~/taildrive` and go to `<tailnet>/<pi-hostname>/homescout` for the shared homescout data. To unmount:
+
+```bash
+umount ~/taildrive
+```
+
+If you didn't add your user to the `davfs2` group, run the `mount` command with `sudo`.
+
 ## 7. Schedule device scans and speedtests
 
 You can run homescout in two ways: as a **long-lived daemon** with `--schedule` (recommended), or via **cron**.
