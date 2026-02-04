@@ -7,8 +7,12 @@ Guidance for agentic coding tools working in this repo.
 - Language: Go (module `homescout`, Go 1.21).
 - Entry point: `cmd/homescout/main.go`.
 - Packages: `pkg/analysis`, `pkg/config`, `pkg/output`, `pkg/scanner`, `pkg/speedtest`.
-- Config: simple YAML + `HOMESCOUT_` env overrides.
-- Output: JSON and JSONL files under `output_dir`.
+- Config: simple YAML (`key: value`) + `HOMESCOUT_` env overrides. Keys: `output_dir`, `subnet`, `scan_interval_hint`, `speedtest_every_n_scans`, `retention_days`, `speedtest_retention_days`, `known_devices_file`, `history_compression_days`. Config has `Validate()`.
+- Output: JSON and JSONL under `output_dir`. Primary type is `output.Snapshot` (Metadata, Devices, Speedtest, Stats). Device type is `output.Device` (ip, mac, vendor, hostname, friendly_name, notes, status, response_time_ms, first_seen, last_seen, times_seen).
+- Scanner: `scanner.Scan()` returns `ScanResult` (Devices, Subnet, LocalIP, Duration, Stats). Uses embedded gzipped base64 OUI CSV in `pkg/scanner/oui.go` for vendor lookup; `loadOUI()` / `ouiVendor()`.
+- Known devices: optional YAML at `known_devices_file`; entries may include `mac`, `ip`, `name`, `notes`, `hostname`, `vendor`. See `known_devices.sample.yaml`. MAC takes precedence over IP when matching.
+- Analysis: `pkg/analysis` provides `RollingAverage`, `Percentile`, `Degraded` for speedtest stats (rolling_avg_7d, percentile_95, degraded in metadata/snapshot).
+- Git: `bin/` and `config.yaml` / `config.yml` are in `.gitignore`; do not commit build artifacts or local config.
 
 ## Build / test / lint
 
@@ -58,10 +62,10 @@ There are currently no `*_test.go` files in the repo. If you add tests, use the 
 
 ### Types and structs
 
-- Exported types use `CamelCase` (e.g., `SpeedtestStats`).
-- Internal helpers use `camelCase` (e.g., `pingSweep`).
+- Exported types use `CamelCase` (e.g., `SpeedtestResult`, `Snapshot`).
+- Internal helpers use `camelCase` (e.g., `pingSweep`, `loadOUI`).
 - Struct tags follow snake_case JSON/YAML keys, e.g., `json:"speedtest_retention_days"`.
-- Use `omitempty` for optional JSON fields (see `scanner.Device`).
+- Use `omitempty` for optional JSON fields (see `output.Device`).
 
 ### Naming
 
@@ -102,17 +106,18 @@ There are currently no `*_test.go` files in the repo. If you add tests, use the 
 ### I/O and file layout
 
 - Output is written under `output_dir`:
-  - `current.json` (atomic replace).
-  - `history/YYYY-MM-DD.jsonl` (append-only).
+  - `current.json` (atomic replace; full `output.Snapshot`).
+  - `history/YYYY-MM-DD.jsonl` (append-only, one JSON object per line; UTC date-rotated).
   - `speedtests.jsonl` (append-only).
-- Use atomic writes for whole-file updates (`writeFileAtomic`).
+- Retention: prune history and speedtest files by config days; optionally gzip history files older than `history_compression_days`.
+- Use atomic writes for whole-file updates (`writeFileAtomic` in `pkg/output`).
 - JSONL files are newline-delimited; preserve trailing newline.
 
 ### Parsing and validation
 
 - YAML parsing is intentionally simple (line-based `key: value`).
 - Ignore comments/blank lines; avoid introducing complex YAML features.
-- Config is layered: defaults -> YAML -> env overrides -> CLI flags.
+- Config is layered: defaults → YAML file → env overrides. CLI only passes config path (`--config`), `--with-speedtest`, `--export-days`, `--format`.
 
 ### Networking / OS behavior
 
@@ -121,7 +126,8 @@ There are currently no `*_test.go` files in the repo. If you add tests, use the 
 
 ### External dependencies
 
-- `github.com/showwin/speedtest-go` is the only third-party dependency.
+- `github.com/showwin/speedtest-go` (v1.5.1) is the only third-party dependency.
+- OUI data is embedded (gzipped base64 CSV in `pkg/scanner/oui.go`); no network calls for vendor lookup.
 - Keep imports minimal; prefer standard library when possible.
 
 ## Cursor / Copilot rules

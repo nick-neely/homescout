@@ -24,6 +24,9 @@ func LoadKnownDevices(path string) ([]KnownDevice, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		if strings.HasPrefix(line, "devices:") {
+			continue
+		}
 		if strings.HasPrefix(line, "-") {
 			if current.Name != "" || current.MAC != "" || current.IP != "" {
 				devices = append(devices, current)
@@ -47,6 +50,12 @@ func LoadKnownDevices(path string) ([]KnownDevice, error) {
 			current.IP = value
 		case "name":
 			current.Name = value
+		case "notes":
+			current.Notes = value
+		case "hostname":
+			current.Hostname = value
+		case "vendor":
+			current.Vendor = value
 		}
 	}
 	if err := scanner.Err(); err != nil {

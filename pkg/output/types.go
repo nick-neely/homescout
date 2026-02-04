@@ -32,6 +32,7 @@ type Device struct {
 	Vendor         string    `json:"vendor,omitempty"`
 	Hostname       string    `json:"hostname,omitempty"`
 	FriendlyName   string    `json:"friendly_name,omitempty"`
+	Notes          string    `json:"notes,omitempty"`
 	Status         string    `json:"status"`
 	ResponseTimeMS int64     `json:"response_time_ms,omitempty"`
 	FirstSeen      time.Time `json:"first_seen"`

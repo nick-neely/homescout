@@ -1,57 +1,72 @@
 # homescout
 
-Network device & speed monitor for Raspberry Pi. Discovers LAN devices via ARP/ping, tracks internet performance, and writes durable JSON logs for downstream analysis. Built for Tailscale exit nodes, designed for reliability over real-time. Written in Go.
+Network device and speed monitor for Raspberry Pi (or any Linux host). Discovers LAN devices via ARP and ping, tracks internet performance with periodic speedtests, and writes durable JSON/JSONL logs for downstream analysis. Built for Tailscale exit nodes; designed for reliability over real-time. Written in Go.
+
+## Requirements
+
+- **Go 1.21+** to build.
+- **Linux** recommended: ARP and ping-based discovery are disabled on Windows.
+- Optional: `ip neigh` or `arp` for MAC resolution; otherwise devices are still listed by IP with best-effort hostname.
 
 ## Features
 
 - ARP discovery + bounded-concurrency ping sweep for a /24 subnet.
-- MAC vendor lookup with an embedded trimmed IEEE OUI list.
+- MAC vendor lookup with an embedded IEEE OUI database.
 - Reverse DNS hostname resolution where possible.
 - Speedtest metrics via `github.com/showwin/speedtest-go`.
 - Atomic `current.json` plus append-only JSONL logs for history and speedtests.
 - Retention controls and optional gzip compression of old history files.
 
-## Build
-
-```bash
-GOOS=linux GOARCH=arm64 go build -o homescout ./cmd/homescout
-```
-
-Or use the Makefile:
+## Quick start
 
 ```bash
 make build
+./bin/homescout --config config.yaml
 ```
 
-## Install (Raspberry Pi)
+Without a config file, homescout uses defaults (e.g. `output_dir: /var/lib/homescout`, `subnet: auto`). Use `--config /path/to/config.yaml` for production.
+
+## Output layout
+
+All output lives under `output_dir` (default `/var/lib/homescout`):
+
+| Path                       | Description                                               |
+| -------------------------- | --------------------------------------------------------- |
+| `current.json`             | Latest scan: metadata, devices, stats (atomic overwrite). |
+| `history/YYYY-MM-DD.jsonl` | One JSON object per line, one file per day (append-only). |
+| `speedtests.jsonl`         | One speedtest result per line (append-only).              |
+
+History and speedtest files are pruned automatically by retention settings.
+
+## Commands
+
+### Scan (default)
+
+Run a device scan and optionally a speedtest:
 
 ```bash
-make install-pi
+homescout --config /etc/homescout/config.yaml
+homescout --config /etc/homescout/config.yaml --with-speedtest   # force speedtest this run
 ```
 
-## Cron examples
+Speedtest can also run automatically every N scans via config (`speedtest_every_n_scans`).
 
-Run device scan every 5 minutes and speedtest hourly:
+### Export
 
-```cron
-*/5 * * * * /usr/local/bin/homescout --config /etc/homescout/config.yaml >> /var/log/homescout.log 2>&1
-0 * * * * /usr/local/bin/homescout --config /etc/homescout/config.yaml --with-speedtest >> /var/log/homescout.log 2>&1
+Export speedtest history to JSON or CSV (e.g. for dashboards or spreadsheets):
+
+```bash
+homescout --config /etc/homescout/config.yaml --export-days 7 --format json
+homescout --config /etc/homescout/config.yaml --export-days 30 --format csv
 ```
 
-## Systemd example
-
-```ini
-[Unit]
-Description=Homescout device scan
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/homescout --config /etc/homescout/config.yaml
-```
+Defaults: `--export-days 7`, `--format json`.
 
 ## Configuration
 
-`config.yaml` is a simple key/value YAML:
+homescout reads a simple YAML config and supports environment overrides with the `HOMESCOUT_` prefix (e.g. `HOMESCOUT_OUTPUT_DIR`, `HOMESCOUT_SUBNET`). Order: defaults → YAML → env → CLI flags.
+
+Example `config.yaml`:
 
 ```yaml
 output_dir: /var/lib/homescout
@@ -64,21 +79,100 @@ history_compression_days: 7
 known_devices_file: /etc/homescout/known_devices.yaml
 ```
 
-Environment overrides use `HOMESCOUT_` prefixes, e.g. `HOMESCOUT_OUTPUT_DIR`.
+| Key                        | Purpose                                                           |
+| -------------------------- | ----------------------------------------------------------------- |
+| `output_dir`               | Directory for `current.json`, `history/`, and `speedtests.jsonl`. |
+| `subnet`                   | CIDR to scan (e.g. `192.168.1.0/24`) or `auto` to detect.         |
+| `scan_interval_hint`       | Scan cadence in seconds (metadata only).                          |
+| `speedtest_every_n_scans`  | Run speedtest every N scans.                                      |
+| `retention_days`           | Days to keep history files.                                       |
+| `speedtest_retention_days` | Days to keep speedtest lines.                                     |
+| `history_compression_days` | Gzip history files older than N days (0 disables).                |
+| `known_devices_file`       | Optional YAML with friendly names/notes per device.               |
 
-## Output layout
+### Known devices
 
+Optional metadata (names, notes, vendor overrides) is merged into scan output from a file at `known_devices_file`. Entries can use `mac`, `ip`, `name`, `notes`, `hostname`, or `vendor`. MAC entries take precedence.
+
+Example `/etc/homescout/known_devices.yaml`:
+
+```yaml
+devices:
+  - mac: "AA:BB:CC:DD:EE:FF"
+    name: "Living Room TV"
+    notes: "Reserved DHCP lease"
+    vendor: "Samsung Electronics"
+  - ip: "192.168.1.20"
+    name: "NAS"
+    hostname: "nas.local"
 ```
-/var/lib/homescout/
-  current.json
-  history/
-    2026-02-03.jsonl
-  speedtests.jsonl
+
+Vendor lookups use an embedded IEEE OUI database (no network calls).
+
+## Deployment
+
+### Cron
+
+Run a scan every 5 minutes and speedtest hourly:
+
+```cron
+*/5 * * * * /usr/local/bin/homescout --config /etc/homescout/config.yaml >> /var/log/homescout.log 2>&1
+0 * * * * /usr/local/bin/homescout --config /etc/homescout/config.yaml --with-speedtest >> /var/log/homescout.log 2>&1
 ```
 
-- `current.json` is an atomic replacement of the latest scan.
-- `history/*.jsonl` appends one line per scan (UTC date-rotated).
-- `speedtests.jsonl` is a dedicated append-only log for time-series analysis.
+### systemd
+
+`/etc/systemd/system/homescout.service`:
+
+```ini
+[Unit]
+Description=Homescout scan
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/homescout --config /etc/homescout/config.yaml
+```
+
+`/etc/systemd/system/homescout.timer`:
+
+```ini
+[Unit]
+Description=Run homescout every 5 minutes
+
+[Timer]
+OnBootSec=2m
+OnUnitActiveSec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now homescout.timer
+```
+
+### Install on Raspberry Pi
+
+```bash
+make install-pi
+```
+
+Builds and installs to `/usr/local/bin/homescout`.
+
+## Syncing data
+
+- **Tailscale Drive**: set `output_dir` to a mounted Taildrive path so JSON logs are written directly to the share.
+- **rsync**: copy output to another host for analysis:
+
+  ```bash
+  rsync -avz /var/lib/homescout/ user@server:/srv/homescout/
+  ```
 
 ## Analysis examples
 
@@ -106,20 +200,9 @@ Export speedtests:
 homescout --export-days 30 --format csv > speedtests.csv
 ```
 
-## Tailscale Drive / rsync sync
-
-With Tailscale Drive:
+## Build and test
 
 ```bash
-tailscale drive share /var/lib/homescout
+make build    # → bin/homescout
+make test     # go test ./...
 ```
-
-Or with rsync over Tailscale:
-
-```bash
-rsync -avz /var/lib/homescout/ oraclevm:/data/homescout/
-```
-
-## Known devices
-
-See `known_devices.sample.yaml` for a friendly-name mapping format.

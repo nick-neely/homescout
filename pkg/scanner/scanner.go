@@ -21,9 +21,12 @@ var ErrNoNetwork = errors.New("no network interface detected")
 
 // KnownDevice represents a friendly mapping.
 type KnownDevice struct {
-	MAC  string
-	IP   string
-	Name string
+	MAC      string
+	IP       string
+	Name     string
+	Notes    string
+	Hostname string
+	Vendor   string
 }
 
 type ScanResult struct {
@@ -312,7 +315,18 @@ func buildDevice(ip, mac, vendor, status string, latency int64, known map[string
 	device.ResponseTimeMS = latency
 	device.Hostname = resolveHostname(ip)
 	if knownDevice, ok := known[key]; ok {
-		device.FriendlyName = knownDevice.Name
+		if knownDevice.Name != "" {
+			device.FriendlyName = knownDevice.Name
+		}
+		if knownDevice.Notes != "" {
+			device.Notes = knownDevice.Notes
+		}
+		if knownDevice.Hostname != "" && device.Hostname == "" {
+			device.Hostname = knownDevice.Hostname
+		}
+		if knownDevice.Vendor != "" && (device.Vendor == "" || strings.EqualFold(device.Vendor, "unknown")) {
+			device.Vendor = knownDevice.Vendor
+		}
 	}
 
 	return device
