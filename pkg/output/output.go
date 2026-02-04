@@ -12,7 +12,7 @@ import (
 )
 
 type Config struct {
-	DataDir                string
+	OutputDir              string
 	HistoryRetentionDays   int
 	SpeedtestRetentionDays int
 }
@@ -22,13 +22,13 @@ type Writer struct {
 }
 
 func NewWriter(cfg Config) (*Writer, error) {
-	if cfg.DataDir == "" {
-		cfg.DataDir = "data"
+	if cfg.OutputDir == "" {
+		cfg.OutputDir = "data"
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.OutputDir, 0o755); err != nil {
 		return nil, err
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "history"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(cfg.OutputDir, "history"), 0o755); err != nil {
 		return nil, err
 	}
 	return &Writer{cfg: cfg}, nil
@@ -36,7 +36,7 @@ func NewWriter(cfg Config) (*Writer, error) {
 
 func (w *Writer) WriteCurrent(ctx context.Context, v any) error {
 	_ = ctx
-	path := filepath.Join(w.cfg.DataDir, "current.json")
+	path := filepath.Join(w.cfg.OutputDir, "current.json")
 	payload, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
@@ -47,7 +47,7 @@ func (w *Writer) WriteCurrent(ctx context.Context, v any) error {
 func (w *Writer) AppendHistory(ctx context.Context, v any, timestamp time.Time) error {
 	_ = ctx
 	date := timestamp.UTC().Format("2006-01-02")
-	path := filepath.Join(w.cfg.DataDir, "history", fmt.Sprintf("%s.jsonl", date))
+	path := filepath.Join(w.cfg.OutputDir, "history", fmt.Sprintf("%s.jsonl", date))
 	if err := appendJSONLine(path, v); err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func (w *Writer) AppendHistory(ctx context.Context, v any, timestamp time.Time) 
 
 func (w *Writer) AppendSpeedtest(ctx context.Context, v any, timestamp time.Time) error {
 	_ = ctx
-	path := filepath.Join(w.cfg.DataDir, "speedtests.jsonl")
+	path := filepath.Join(w.cfg.OutputDir, "speedtests.jsonl")
 	if err := appendJSONLine(path, v); err != nil {
 		return err
 	}
@@ -101,7 +101,7 @@ func (w *Writer) pruneHistory(now time.Time) error {
 		return nil
 	}
 	cutoff := now.AddDate(0, 0, -w.cfg.HistoryRetentionDays)
-	entries, err := os.ReadDir(filepath.Join(w.cfg.DataDir, "history"))
+	entries, err := os.ReadDir(filepath.Join(w.cfg.OutputDir, "history"))
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func (w *Writer) pruneHistory(now time.Time) error {
 			continue
 		}
 		if date.Before(cutoff) {
-			_ = os.Remove(filepath.Join(w.cfg.DataDir, "history", name))
+			_ = os.Remove(filepath.Join(w.cfg.OutputDir, "history", name))
 		}
 	}
 	return nil
@@ -129,7 +129,7 @@ func (w *Writer) pruneSpeedtests(now time.Time) error {
 	if w.cfg.SpeedtestRetentionDays <= 0 {
 		return nil
 	}
-	path := filepath.Join(w.cfg.DataDir, "speedtests.jsonl")
+	path := filepath.Join(w.cfg.OutputDir, "speedtests.jsonl")
 	file, err := os.Open(path)
 	if err != nil {
 		return nil
