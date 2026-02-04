@@ -25,6 +25,7 @@ const (
 
 type Config struct {
 	Interface       string
+	Subnet          string
 	PingConcurrency int
 	PingTimeout     time.Duration
 	LookupVendors   bool
@@ -59,12 +60,22 @@ func New(cfg Config) *Scanner {
 }
 
 func (s *Scanner) Scan(ctx context.Context) (Result, error) {
-	iface, ipNet, err := pickInterface(s.cfg.Interface)
-	if err != nil {
-		return Result{}, err
-	}
-	if ipNet == nil {
-		return Result{}, ErrNoNetwork
+	var ipNet *net.IPNet
+	if s.cfg.Subnet != "" {
+		_, parsed, err := net.ParseCIDR(s.cfg.Subnet)
+		if err != nil {
+			return Result{}, err
+		}
+		ipNet = parsed
+	} else {
+		_, detected, err := pickInterface(s.cfg.Interface)
+		if err != nil {
+			return Result{}, err
+		}
+		if detected == nil {
+			return Result{}, ErrNoNetwork
+		}
+		ipNet = detected
 	}
 	addresses, err := hostsInCIDR(ipNet)
 	if err != nil {
@@ -72,7 +83,7 @@ func (s *Scanner) Scan(ctx context.Context) (Result, error) {
 	}
 
 	reachable := s.pingSweep(ctx, addresses)
-	arpEntries := readARPTable(iface.Name)
+	arpEntries := readARPTable(s.cfg.Interface)
 
 	devices := mergeDevices(reachable, arpEntries, s.cfg.LookupVendors)
 	sort.Slice(devices, func(i, j int) bool {
