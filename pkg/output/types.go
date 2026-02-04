@@ -27,17 +27,20 @@ type Metadata struct {
 }
 
 type Device struct {
-	IP             string    `json:"ip"`
-	MAC            string    `json:"mac,omitempty"`
-	Vendor         string    `json:"vendor,omitempty"`
-	Hostname       string    `json:"hostname,omitempty"`
-	FriendlyName   string    `json:"friendly_name,omitempty"`
-	Notes          string    `json:"notes,omitempty"`
-	Status         string    `json:"status"`
-	ResponseTimeMS int64     `json:"response_time_ms,omitempty"`
-	FirstSeen      time.Time `json:"first_seen"`
-	LastSeen       time.Time `json:"last_seen"`
-	TimesSeen      int       `json:"times_seen"`
+	IP                    string    `json:"ip"`
+	MAC                   string    `json:"mac,omitempty"`
+	Vendor                string    `json:"vendor,omitempty"`
+	Hostname              string    `json:"hostname,omitempty"`
+	FriendlyName          string    `json:"friendly_name,omitempty"`
+	Notes                 string    `json:"notes,omitempty"`
+	Status                string    `json:"status"`
+	StatusChangedAt       time.Time `json:"status_changed_at"`
+	StatusDurationSeconds int64     `json:"status_duration_seconds"`
+	ResponseTimeMS        int64     `json:"response_time_ms,omitempty"`
+	FirstSeen             time.Time `json:"first_seen"`
+	LastSeen              time.Time `json:"last_seen"`
+	LastSeenAgeSeconds    int64     `json:"last_seen_age_seconds"`
+	TimesSeen             int       `json:"times_seen"`
 }
 
 type SpeedtestResult struct {

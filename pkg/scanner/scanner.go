@@ -33,6 +33,7 @@ type ScanResult struct {
 	Devices   []output.Device
 	Subnet    string
 	LocalIP   string
+	Timestamp time.Time
 	Duration  time.Duration
 	Stats     output.Stats
 	DeviceMap map[string]output.Device
@@ -52,19 +53,21 @@ func Scan(ctx context.Context, subnet string, known []KnownDevice, previous *out
 	}
 
 	start := time.Now()
+	scanTime := start.UTC()
 	arpEntries := arpScan(ctx)
 	responsive := pingSweep(ctx, subnet)
 
 	knownMap := mapKnownDevices(known)
 	previousMap := buildPreviousMap(previous)
 
-	devices := mergeResults(responsive, arpEntries, knownMap, previousMap)
+	devices := mergeResults(responsive, arpEntries, knownMap, previousMap, scanTime)
 	stats := computeStats(devices, previousMap)
 
 	return ScanResult{
 		Devices:   devices,
 		Subnet:    subnet,
 		LocalIP:   localIP,
+		Timestamp: scanTime,
 		Duration:  time.Since(start),
 		Stats:     stats,
 		DeviceMap: previousMap,
@@ -244,7 +247,7 @@ func incrementIP(ip net.IP) net.IP {
 	return dup
 }
 
-func mergeResults(responsive map[string]int64, arpEntries map[string]string, known map[string]KnownDevice, previous map[string]output.Device) []output.Device {
+func mergeResults(responsive map[string]int64, arpEntries map[string]string, known map[string]KnownDevice, previous map[string]output.Device, scanTime time.Time) []output.Device {
 	vendorLookup := loadOUI()
 	seen := make(map[string]bool)
 	var devices []output.Device
@@ -252,7 +255,7 @@ func mergeResults(responsive map[string]int64, arpEntries map[string]string, kno
 	for ip, latency := range responsive {
 		mac := arpEntries[ip]
 		vendor := ouiVendor(mac, vendorLookup)
-		device := buildDevice(ip, mac, vendor, "online", latency, known, previous)
+		device := buildDevice(ip, mac, vendor, "online", latency, known, previous, scanTime)
 		devices = append(devices, device)
 		seen[ip] = true
 	}
@@ -262,7 +265,7 @@ func mergeResults(responsive map[string]int64, arpEntries map[string]string, kno
 			continue
 		}
 		vendor := ouiVendor(mac, vendorLookup)
-		device := buildDevice(ip, mac, vendor, "offline", 0, known, previous)
+		device := buildDevice(ip, mac, vendor, "offline", 0, known, previous, scanTime)
 		devices = append(devices, device)
 	}
 
@@ -273,8 +276,11 @@ func mergeResults(responsive map[string]int64, arpEntries map[string]string, kno
 		if _, ok := responsive[device.IP]; ok {
 			continue
 		}
-		device.Status = "offline"
-		device.LastSeen = time.Now().UTC()
+		if device.Status != "offline" {
+			device.Status = "offline"
+			device.StatusChangedAt = scanTime
+		}
+		device.ResponseTimeMS = 0
 		devices = append(devices, device)
 	}
 
@@ -282,25 +288,32 @@ func mergeResults(responsive map[string]int64, arpEntries map[string]string, kno
 		return devices[i].IP < devices[j].IP
 	})
 
+	updateDeviceInsights(devices, scanTime)
 	return devices
 }
 
-func buildDevice(ip, mac, vendor, status string, latency int64, known map[string]KnownDevice, previous map[string]output.Device) output.Device {
+func buildDevice(ip, mac, vendor, status string, latency int64, known map[string]KnownDevice, previous map[string]output.Device, scanTime time.Time) output.Device {
 	key := deviceKey(ip, mac)
 	device, found := previous[key]
 	if !found {
 		device = output.Device{
-			IP:        ip,
-			MAC:       mac,
-			Vendor:    vendor,
-			Status:    status,
-			FirstSeen: time.Now().UTC(),
-			LastSeen:  time.Now().UTC(),
-			TimesSeen: 1,
+			IP:              ip,
+			MAC:             mac,
+			Vendor:          vendor,
+			Status:          status,
+			StatusChangedAt: scanTime,
+			FirstSeen:       scanTime,
+			LastSeen:        scanTime,
+			TimesSeen:       1,
 		}
 	} else {
-		device.LastSeen = time.Now().UTC()
-		device.Status = status
+		device.LastSeen = scanTime
+		if device.Status != status {
+			device.Status = status
+			device.StatusChangedAt = scanTime
+		} else if device.StatusChangedAt.IsZero() {
+			device.StatusChangedAt = scanTime
+		}
 		if status == "online" {
 			device.TimesSeen++
 		}
@@ -330,6 +343,22 @@ func buildDevice(ip, mac, vendor, status string, latency int64, known map[string
 	}
 
 	return device
+}
+
+func updateDeviceInsights(devices []output.Device, scanTime time.Time) {
+	for i := range devices {
+		if devices[i].StatusChangedAt.IsZero() {
+			devices[i].StatusChangedAt = scanTime
+		}
+		devices[i].StatusDurationSeconds = int64(scanTime.Sub(devices[i].StatusChangedAt).Seconds())
+		devices[i].LastSeenAgeSeconds = int64(scanTime.Sub(devices[i].LastSeen).Seconds())
+		if devices[i].LastSeenAgeSeconds < 0 {
+			devices[i].LastSeenAgeSeconds = 0
+		}
+		if devices[i].StatusDurationSeconds < 0 {
+			devices[i].StatusDurationSeconds = 0
+		}
+	}
 }
 
 func resolveHostname(ip string) string {
