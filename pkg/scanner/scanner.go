@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
 	"net"
 	"os/exec"
 	"regexp"
@@ -36,6 +35,8 @@ type Device struct {
 	MAC       string `json:"mac,omitempty"`
 	Hostname  string `json:"hostname,omitempty"`
 	Vendor    string `json:"vendor,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Notes     string `json:"notes,omitempty"`
 	Reachable bool   `json:"reachable"`
 }
 
@@ -300,43 +301,18 @@ func reverseDNS(ip string) string {
 	return strings.TrimSuffix(addrs[0], ".")
 }
 
-var (
-	vendorCacheMu sync.Mutex
-	vendorCache   = map[string]string{}
-)
-
 func lookupVendor(mac string) string {
-	prefix := strings.ToUpper(strings.ReplaceAll(mac, ":", ""))
+	prefix := normalizeMAC(mac)
 	if len(prefix) < 6 {
 		return ""
 	}
 	prefix = prefix[:6]
-	vendorCacheMu.Lock()
-	if vendor, ok := vendorCache[prefix]; ok {
-		vendorCacheMu.Unlock()
-		return vendor
-	}
-	vendorCacheMu.Unlock()
-
-	vendor := lookupVendorRemote(mac)
-	if vendor == "" {
-		vendor = "Unknown"
-	}
-	vendorCacheMu.Lock()
-	vendorCache[prefix] = vendor
-	vendorCacheMu.Unlock()
-	return vendor
-}
-
-func lookupVendorRemote(mac string) string {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, "curl", "-fsS", fmt.Sprintf("https://api.macvendors.com/%s", mac))
-	output, err := cmd.Output()
-	if err != nil {
-		log.Printf("vendor lookup failed for %s: %v", mac, err)
+	ouiOnce.Do(loadOUIDatabase)
+	if ouiErr != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(output))
+	if vendor, ok := ouiMap[prefix]; ok {
+		return vendor
+	}
+	return "Unknown"
 }

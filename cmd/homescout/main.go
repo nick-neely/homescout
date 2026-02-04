@@ -128,6 +128,12 @@ func runScan(args []string) error {
 		}
 		return fmt.Errorf("scan failed: %w", err)
 	}
+	knownDevices, err := scanner.LoadKnownDevices(cfg.KnownDevicesPath)
+	if err != nil {
+		log.Printf("known devices load failed: %v", err)
+	} else {
+		result.Devices = scanner.ApplyKnownDevices(result.Devices, knownDevices)
+	}
 
 	writer, err := output.NewWriter(output.Config{
 		OutputDir:              cfg.OutputDir,
